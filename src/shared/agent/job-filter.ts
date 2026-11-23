@@ -16,6 +16,7 @@ import {
   isGenericCareerToken,
   isJobTitleAllowed,
   isCareerGateActive,
+  findDominantNonDevRole,
 } from './career-gate'
 
 /**
@@ -376,6 +377,16 @@ export function evaluateJobCandidate(
   //     否则一旦放宽方向，销售/客服/行政岗会直接灌进投递队列。
   if (isUnrelatedCareer(job.title, targetCareers)) {
     return { pass: false, reason: `职业方向不匹配（无关行业：${job.title}）` }
+  }
+
+  // 1.55 没读到方向时（设置读取失败 / 用户没填）也不能整页放行：
+  //     主职能是采购 / 销售 / 客服等非开发岗，照样不许入队。
+  //     用户自己填了非开发方向时由下面的硬闸门按职能词严格匹配，不受这条影响。
+  if (!isCareerGateActive(targetCareers)) {
+    const dominantRole = findDominantNonDevRole(job.title)
+    if (dominantRole) {
+      return { pass: false, reason: `职业方向（主职能「${dominantRole}」不是开发岗，且未读到岗位名称）` }
+    }
   }
 
   // 1.6 技术栈硬拦截：目标方向明确写了 PHP 时，「Java开发」「前端开发」不能进队列，

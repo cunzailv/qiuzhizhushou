@@ -8,12 +8,17 @@ import FilterPanel from '../components/FilterPanel'
 import BatchControlCard from '../components/BatchControlCard'
 import { subscribeAssistantState } from '../../shared/assistant-state'
 import type { AssistantRuntimeState } from '../../shared/runtime-state'
+import { getScrapeCount } from '../../shared/db/job-scrape-store'
+import { getSetting, setSetting } from '../../shared/db/settings-store'
+import { CONSERVATIVE_VALUES } from '../../shared/types/safety-preset'
+import { Database, Download } from 'lucide-react'
 
 const MOD = 'Popup:Dashboard'
 
 interface DashboardProps {
   onStartApply?: (filters: ApplyFilters) => void
   onStopApply?: () => void
+  onScrapeJobs?: (maxJobs: number, withDetail: boolean) => void
   applyRunning?: boolean
   runtime: AssistantRuntimeState
 }
@@ -21,16 +26,52 @@ interface DashboardProps {
 export default function Dashboard({
   onStartApply,
   onStopApply,
+  onScrapeJobs,
   applyRunning,
   runtime,
 }: DashboardProps) {
   const [stats, setStats] = useState({ total: 0, today: 0, interview: 0, read: 0, passRate: 0 })
   const [filters, setFilters] = useState<ApplyFilters>(DEFAULT_FILTERS)
   const [filterCollapsed, setFilterCollapsed] = useState(true)
+  const [scrapeCount, setScrapeCount] = useState(0)
+  const [scraping, setScraping] = useState(false)
+  // 采集数量跟随「设置 → 单次扫描数量」，不再硬编码 20
+  const [scrapeLimit, setScrapeLimit] = useState<number>(CONSERVATIVE_VALUES.maxScanCount)
 
   useEffect(() => {
     loadData()
   }, [])
+
+  // 采集库数量 + 采集上限：打开时读一次，设置页/导出页改动时实时同步
+  useEffect(() => {
+    const refreshCount = () => { void getScrapeCount().then(setScrapeCount).catch(() => {}) }
+    const refreshLimit = () => {
+      void getSetting<number>('maxScanCount', CONSERVATIVE_VALUES.maxScanCount)
+        .then((v) => setScrapeLimit(Number.isFinite(v) && v >= 0 ? v : CONSERVATIVE_VALUES.maxScanCount))
+        .catch(() => {})
+    }
+    refreshCount()
+    refreshLimit()
+    const onChange = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area !== 'local') return
+      if (changes['job_scrape_library']) refreshCount()
+      if (changes['setting_maxScanCount']) refreshLimit()
+    }
+    chrome.storage.onChanged?.addListener(onChange)
+    return () => chrome.storage.onChanged?.removeListener(onChange)
+  }, [])
+
+  async function handleScrape() {
+    if (scraping || !onScrapeJobs) return
+    setScraping(true)
+    try {
+      onScrapeJobs(scrapeLimit, true)
+      // 采集在 content 侧异步进行，count 由 storage.onChanged 自动刷新
+      setTimeout(() => setScraping(false), 3000)
+    } catch {
+      setScraping(false)
+    }
+  }
 
   // AIbot 页 / 设置页 / 网页浮窗改了 AI 评分开关时，概览筛选条件实时同步
   useEffect(() => {
@@ -125,6 +166,52 @@ export default function Dashboard({
         onStopApply={() => onStopApply?.()}
         onFilterChange={handleFilterChange}
       />
+
+      {/* 只采集不投递：抓岗位 + 提技能，供导出分析「公司要什么技能」 */}
+      <div className="rounded-xl border border-surface-hairline bg-surface-darkest p-3 space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-text-muted" />
+            <div>
+              <p className="text-sm text-text-primary">只采集岗位（不投递）</p>
+              <p className="text-xs text-text-muted">自动翻页抓取 + 提技能，边采边存、退出不丢，累计 {scrapeCount} 个</p>
+            </div>
+          </div>
+        </div>
+        {/* 采集数量：直接在这里改，写入共享设置 setting_maxScanCount，与设置页联动 */}
+        <div className="flex items-center gap-2">
+          <label htmlFor="scrape-limit" className="text-xs text-text-muted whitespace-nowrap">每次采集数量</label>
+          <select
+            id="scrape-limit"
+            value={scrapeLimit}
+            onChange={(e) => {
+              const v = parseInt(e.target.value, 10)
+              setScrapeLimit(v)
+              void setSetting('maxScanCount', v).catch(() => {})
+            }}
+            className="input-field flex-1 text-xs"
+          >
+            {[10, 20, 30, 50, 80, 100, 150, 200].map((v) => (
+              <option key={v} value={v}>{v} 个</option>
+            ))}
+            <option value={0}>不限制</option>
+          </select>
+        </div>
+        <button
+          onClick={handleScrape}
+          disabled={scraping || applyRunning}
+          className="w-full px-3 py-2 text-xs rounded-lg bg-surface-dark text-text-secondary hover:text-text-primary transition-colors disabled:opacity-50"
+        >
+          {scraping ? '采集中…（已边采边存，可随时关闭）' : '开始自动翻页采集岗位'}
+        </button>
+        <button
+          onClick={() => { void chrome.runtime.sendMessage({ type: 'OPEN_OPTIONS', payload: { tab: 'export' } }).catch(() => {}) }}
+          className="w-full flex items-center justify-center gap-1 text-xs text-text-muted hover:text-primary-light transition-colors"
+        >
+          <Download className="w-3 h-3" />
+          打开导出中心看技能统计 / 导出 CSV
+        </button>
+      </div>
     </div>
   )
 }

@@ -63,10 +63,11 @@ function job(id: string, title: string, tags: string[] = []): RelevanceJob {
 }
 
 describe('本地语义相关性 computeLocalRelevance', () => {
-  it('同义不同字也算相关：后端开发 ↔ PHP开发工程师 / Java后端', () => {
+  it('同义不同字也算相关：后端开发 ↔ PHP开发工程师；跨栈 Java 判不相关', () => {
     expect(computeLocalRelevance(job('1', 'PHP开发工程师'), devInput)).toBe(true)
-    expect(computeLocalRelevance(job('2', '兼职Java后端开发工程师'), devInput)).toBe(true)
     expect(computeLocalRelevance(job('3', '服务端研发工程师（Go）'), devInput)).toBe(true)
+    // 用户第四轮反馈：方向里写了 PHP，Java 岗由岗位名称硬闸门直接否决
+    expect(computeLocalRelevance(job('2', '兼职Java后端开发工程师'), devInput)).toBe(false)
   })
 
   it('含关键词但岗位性质不对 → 不相关（修复旧的 includes 假阳性）', () => {
@@ -186,8 +187,8 @@ describe('assessJobRelevance 主流程', () => {
   it('useAi=false 时只跑本地语义，明确标注 source=local', async () => {
     const res = await assessJobRelevance({ ...devInput, jobs }, { useAi: false })
     expect(res.source).toBe('local')
-    expect(res.hits).toBe(2)
-    expect(res.relevantJobIds).toEqual(['1', '3'])
+    expect(res.hits).toBe(1)
+    expect(res.relevantJobIds).toEqual(['1'])
     expect(mockChatCompletion).not.toHaveBeenCalled()
   })
 
@@ -209,7 +210,7 @@ describe('assessJobRelevance 主流程', () => {
     mockChatCompletion.mockResolvedValue('')
     const res = await assessJobRelevance({ ...devInput, jobs }, { useAi: true })
     expect(res.source).toBe('local')
-    expect(res.hits).toBe(2)
+    expect(res.hits).toBe(1)
   })
 
   it('同一页重复扫描命中 30 分钟缓存，不重复花 AI 预算', async () => {

@@ -17,6 +17,7 @@ import {
   isCareerGateActive,
   describeCareerGate,
   isGenericCareerToken,
+  findDominantNonDevRole,
 } from '../src/shared/agent/career-gate'
 import {
   normalizeCareerTokens,
@@ -28,6 +29,8 @@ import {
   hasSoftwareDirection,
   matchesCareerFamily,
   NON_SOFTWARE_DOMAIN_RE,
+  NON_DEV_ROLE_RE,
+  STRONG_DEV_ROLE_RE,
   SOFTWARE_DEV_ROLE_RE,
 } from '../src/shared/agent/career-gate'
 import { shouldBypassRelevanceGate } from '../src/shared/agent/must-achieve'
@@ -53,9 +56,11 @@ describe('用户填写的岗位名称解析', () => {
     expect(careers).toEqual(USER_DIRECTIONS)
   })
 
-  it('没填方向时不启用硬闸门，也不擅自否决整页', () => {
+  it('没填方向时不启用方向族谱，但主职能非开发岗仍有兜底闸门', () => {
     expect(isCareerGateActive([])).toBe(false)
-    expect(isJobTitleAllowed('产品经理', []).allowed).toBe(true)
+    expect(isJobTitleAllowed('后端开发工程师', []).allowed).toBe(true)
+    expect(isJobTitleAllowed('产品经理', []).allowed).toBe(false)
+    expect(isJobTitleAllowed('后端采购工程师（IC/耳机/移动电源）', []).allowed).toBe(false)
     expect(describeCareerGate([])).toContain('未填写岗位名称')
   })
 })
@@ -71,7 +76,6 @@ describe('岗位名称硬闸门：用户填了 php / 后台 / AI / 全栈开发'
       'AI算法工程师',
       '高级PHP后台开发工程师',
       'PHP开发工程师（销售系统方向）',
-      '兼职Java后端开发工程师',
       '医疗软件后端开发工程师',
       // 方向只写「后台」时，只写语言栈、不写「后端」二字的岗位仍算同族
       'Laravel开发工程师',
@@ -145,6 +149,67 @@ describe('岗位名称硬闸门：用户填了 php / 后台 / AI / 全栈开发'
     ]
     const leaked = denied.filter((title) => isJobTitleAllowed(title, USER_DIRECTIONS).allowed)
     expect(leaked).toEqual([])
+  })
+
+  it('用户第四轮反馈：填了 php 开发，Java / 前端等其它栈的岗位一律不投', () => {
+    // 用户实际在「岗位名称」里的填法（逗号 / 顿号分隔都要能解析）
+    const realDirections = normalizeCareerTokens('php开发,后端开发,AI,全栈开发')
+    expect(realDirections).toEqual(['php开发', '后端开发', 'AI', '全栈开发'])
+    expect(normalizeCareerTokens('php开发、后端开发、AI、全栈开发')).toEqual(realDirections)
+
+    // 旧链路：方向族谱 5.1 因为方向里有「后端 / 全栈」，把任何语言栈的岗位都算同族，
+    // 跨栈否决又只在采集层传对 targetStacks 时才生效，认领层 / 执行层全部漏拦。
+    const denied = [
+      'Java开发工程师',
+      'java 开发',
+      'Java后端开发工程师',
+      '兼职Java后端开发工程师',
+      '高级JAVA开发工程师',
+      'Spring Boot开发工程师',
+      'Java架构师', // 技术管理岗白名单也不能绕过跨栈否决
+      'Java算法工程师', // 就算沾了 AI 方向，主语言栈不对口照样拦
+      '前端开发工程师',
+      'Python开发工程师',
+      'C++开发工程师',
+      'Android开发工程师',
+    ]
+    for (const dirs of [USER_DIRECTIONS, realDirections]) {
+      const leaked = denied.filter((title) => isJobTitleAllowed(title, dirs).allowed)
+      expect(leaked).toEqual([])
+    }
+    expect(isJobTitleAllowed('Java开发工程师', realDirections).reason).toContain('Java')
+  })
+
+  it('跨栈否决只锁方向里写明的栈，不误杀对口岗位与通用岗位', () => {
+    const allowed = [
+      'PHP开发工程师',
+      'Laravel开发工程师',
+      '高级PHP后台开发工程师',
+      '后端开发工程师', // 不带具体栈，交给匹配分
+      '全栈开发工程师',
+      '服务端研发工程师（Go）', // 括号里的补充说明不参与栈判定
+      'AI算法工程师',
+      'PHP开发工程师（销售系统方向）',
+    ]
+    for (const title of allowed) {
+      expect(isJobTitleAllowed(title, USER_DIRECTIONS).allowed, title).toBe(true)
+    }
+  })
+
+  it('方向没写具体语言时不越权锁栈；用户自己填 Java 时 Java 岗照常投', () => {
+    expect(isJobTitleAllowed('Java后端开发工程师', ['后端开发']).allowed).toBe(true)
+    expect(isJobTitleAllowed('Java开发工程师', ['Java开发']).allowed).toBe(true)
+    expect(isJobTitleAllowed('PHP开发工程师', ['Java开发']).allowed).toBe(false)
+  })
+
+  it('入队评估不传 targetStacks 也拦得住 Java（三层不再依赖调用方传参）', () => {
+    const res = evaluateJobCandidate(job('Java开发工程师'), {
+      filters: null,
+      targetCareers: USER_DIRECTIONS,
+      blacklist: new Set(),
+    })
+    expect(res.pass).toBe(false)
+    expect(res.soft).not.toBe(true)
   })
 
   it('用户明确填了架构 / 技术总监时，同方向技术管理岗照常放行', () => {
@@ -296,6 +361,69 @@ describe('运行模式不允许绕过岗位方向', () => {
   })
 })
 
+describe('用户第五轮反馈：为什么会投递「IC 采购专家」（绿联科技）', () => {
+  const realDirections = normalizeCareerTokens('php开发,后端开发,AI,全栈开发')
+
+  it('现场真实标题：技术词做前缀的职能岗一律否决', () => {
+    const denied = [
+      '后端采购工程师（IC/耳机/移动电源）', // IndexedDB 里的真实投递记录
+      '后端采购工程师',
+      'IC采购专家',
+      'IC 采购专家',
+      '采购专家',
+      '供应链采购主管',
+      '后端采购经理',
+      'PHP采购顾问',
+      'AI运营专家',
+      'HR模块AI运营专家',
+      '招聘AI全栈开发专家-金融方向(深圳)', // HR 招人岗，被招的职位名带「全栈开发」
+    ]
+    for (const dirs of [USER_DIRECTIONS, realDirections]) {
+      const leaked = denied.filter((title) => isJobTitleAllowed(title, dirs).allowed)
+      expect(leaked).toEqual([])
+    }
+    const reason = isJobTitleAllowed('后端采购工程师（IC/耳机/移动电源）', realDirections).reason || ''
+    expect(reason).toContain('采购')
+    expect(reason).toContain('技术词只是修饰')
+  })
+
+  it('旧版漏拦的原因：标题里的「后端」触发整体豁免，族谱又只认「后端」二字', () => {
+    expect(NON_DEV_ROLE_RE.test('后端采购工程师')).toBe(true)
+    expect(STRONG_DEV_ROLE_RE.test('后端采购工程师')).toBe(true)
+    expect(findDominantNonDevRole('后端采购工程师')).toBe('采购')
+    expect(matchesCareerFamily('后端采购工程师', USER_DIRECTIONS)).toBe(false)
+  })
+
+  it('职能词只是业务系统修饰语时仍按开发岗处理，不被主职能否决误杀', () => {
+    for (const title of ['采购系统开发工程师', '销售系统开发工程师', '电商销售系统开发工程师', '招聘系统开发工程师']) {
+      expect(findDominantNonDevRole(title), title).toBeNull()
+      expect(isJobTitleAllowed(title, USER_DIRECTIONS).reason, title).toContain('方向族谱')
+    }
+    expect(isJobTitleAllowed('PHP开发工程师（销售系统方向）', USER_DIRECTIONS).allowed).toBe(true)
+    expect(isJobTitleAllowed('销售系统开发工程师', ['销售系统开发']).allowed).toBe(true)
+  })
+
+  it('用户自己就填了采购 / 运营方向时，对应岗位照常投', () => {
+    expect(isJobTitleAllowed('后端采购工程师', ['采购']).allowed).toBe(true)
+    expect(isJobTitleAllowed('AI运营专家', ['运营']).allowed).toBe(true)
+  })
+
+  it('方向读不到（空数组）时入队评估也有兜底，不再整页放行', () => {
+    const res = evaluateJobCandidate(job('后端采购工程师（IC/耳机/移动电源）'), {
+      filters: null,
+      targetCareers: [],
+      blacklist: new Set(),
+    })
+    expect(res.pass).toBe(false)
+    expect(res.reason).toContain('主职能')
+    expect(evaluateJobCandidate(job('PHP开发工程师'), {
+      filters: null,
+      targetCareers: [],
+      blacklist: new Set(),
+    }).pass).toBe(true)
+  })
+})
+
 describe('静态契约：防止旧逻辑回退', () => {
   it('采集层把硬闸门放在循环第一条，并彻底删掉方向软补足', () => {
     const src = read('src/content/index.ts')
@@ -347,6 +475,24 @@ describe('静态契约：防止旧逻辑回退', () => {
     const panel = read('src/popup/components/FilterPanel.tsx')
     expect(panel).toContain('它是硬闸门，海投 / 必达模式也不会放宽')
     expect(panel).toContain('产品经理、销售等不会进队列')
+  })
+
+  it('跨技术栈否决内建在岗位名称硬闸门里，采集 / 认领 / 执行三层统一生效', () => {
+    const gate = read('src/shared/agent/career-gate.ts')
+    expect(gate).toContain("from './stack-guard'")
+    expect(gate).toContain('crossTechStackVerdict(main, careers)')
+    expect(gate).toContain('const crossStack = crossTechStackVerdict(main, careers)')
+    expect(read('src/content/index.ts')).toContain('isJobTitleAllowed(job.title, targetCareers)')
+    expect(read('src/background/campaign-service.ts')).toContain('isJobTitleAllowed(task.jobTitle, gateCareers)')
+  })
+
+  it('主职能闸门在三层入口都生效，方向读不到也不放行职能岗', () => {
+    const gate = read('src/shared/agent/career-gate.ts')
+    expect(gate).toContain('export function findDominantNonDevRole')
+    expect(gate).toContain('findDominantNonDevRole(main)')
+    expect(gate).toContain('if (findDominantNonDevRole(jobTitle)) return false')
+    expect(read('src/shared/agent/job-filter.ts')).toContain('if (!isCareerGateActive(targetCareers))')
+    expect(read('src/content/index.ts')).toContain('!gateActive && findDominantNonDevRole(job.title)')
   })
 
   it('入队评估与本地语义判定都接上硬闸门', () => {

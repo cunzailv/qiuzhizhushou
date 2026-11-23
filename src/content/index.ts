@@ -2,12 +2,13 @@
 import { getActivePlatform } from '../shared/platform'
 import type { PlatformAdapter } from '../shared/platform/types'
 import { resolvePanelPresence } from '../shared/assistant-entry'
-import { executeCampaignTask } from './task-runner'
+import { executeCampaignTask, cleanupUi } from './task-runner'
 import { appendTasksToCampaign } from '../shared/agent/queue-store'
 import {
   isCareerGateActive,
   isJobTitleAllowed,
   describeCareerGate,
+  findDominantNonDevRole,
 } from '../shared/agent/career-gate'
 import {
   collectApplyPageTexts,
@@ -44,7 +45,8 @@ import {
   type AssistantControlState,
   type PanelState,
 } from '../shared/assistant-state'
-import { randomDelay, scanRisk, checkDailyLimit, incrementCounter } from '../shared/antiBot'
+import { randomDelay, scanRisk, simulateScroll, randomMouseMove, checkDailyLimit, incrementCounter } from '../shared/antiBot'
+import { shouldScroll, shouldLongRest, buildExcludeIdSet, SCRAPE_PACE_MIN_MS, SCRAPE_PACE_MAX_MS, SCRAPE_LONG_REST_MIN_MS, SCRAPE_LONG_REST_MAX_MS } from '../shared/antiBot/scrape-pacer'
 import { matchResumeToJob, assessJobRelevance } from '../shared/ai'
 import { recordOutcomeEvent } from '../shared/db/outcome-store'
 import { reactLoop } from '../shared/agent'
@@ -82,6 +84,26 @@ import {
   applyPushLayout,
 } from '../shared/sidebar-layout'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import {
+  saveManualRunSession,
+  readManualRunSession,
+  clearManualRunSession,
+  shouldReturnFromChat,
+  shouldResumeOnListPage,
+} from '../shared/agent/manual-run-session'
+import {
+  createPagination,
+  parseKeywords,
+  planNextPage,
+  readManualPagination,
+  saveManualPagination,
+  clearManualPagination,
+  buildManualPageUrl,
+  type ManualRunPagination,
+} from '../shared/agent/manual-run-pagination'
+import { parseTargetCity } from '../shared/agent/city-codes'
+import { addScrapedJobs, getScrapedJobs, getScrapeCount, jobIdentity, type ScrapedJob } from '../shared/db/job-scrape-store'
+import { analyzeJd } from '../shared/ai/jd-analyzer'
 
 const MOD = 'ContentScript'
 
@@ -96,6 +118,8 @@ async function endManualRun(
   try {
     await reportBatchProgress({ status: 'done', ...patch })
   } catch { /* 进度上报失败不影响主链路 */ }
+  // 半自动已走到收尾：清掉续跑标记，避免下次打开旧列表页时又自动重启一遍
+  void clearManualRunSession()
   // 所有出口（含无简历 / 无岗位 / 风控中断等提前 return）都统一通知 popup，
   // 避免「停止」按钮卡在运行态；两处释放锁幂等。
   try {
@@ -108,6 +132,7 @@ async function endManualRun(
 
 // ------ State ------
 let isApplying = false
+let isScraping = false
 let runStopped = false
 let assistantState: AssistantControlState = DEFAULT_ASSISTANT_STATE
 let campaignTaskCancelled = false
@@ -332,6 +357,58 @@ async function toggleAssistantPanelPresence(ensureExpanded = false): Promise<voi
   void refreshPushLayout(next).catch(() => {})
 }
 
+/**
+ * 聊天页自动回退：Boss 点「立即沟通」整页跳到 /web/geek/chat 时，content script 会在聊天页
+ * 重新加载。若 storage 里还有未结束的半自动会话，说明这次跳转是批量沟通中途发生的，
+ * 直接导航回来源列表页（保留会话，交给列表页 init 续跑）。
+ */
+async function autoReturnFromChatIfNeeded(pageType: string): Promise<void> {
+  try {
+    const session = await readManualRunSession()
+    if (!shouldReturnFromChat({ isChatPage: pageType === 'chat', session })) return
+    log(MOD, 'autoReturnFromChat', `聊天页检测到未结束的半自动会话，返回来源列表页：${session!.sourceUrl}`)
+    if (panelHost) showPanelToast(panelHost, '跳转到沟通页了，正在自动返回岗位列表继续批量沟通…', 'info')
+    // 整页跳转会让 manual 锁残留在 background（startApply 收尾没机会执行），先释放，
+    // 续跑时由 popup / 列表页重新接管，避免出现「锁还占着但不能投」的僵局。
+    void chrome.runtime.sendMessage({ type: 'RUNTIME_RELEASE', payload: { mode: 'manual' } }).catch(() => {})
+    window.location.href = session!.sourceUrl
+  } catch (err) {
+    logWarn(MOD, 'autoReturnFromChat', '自动返回列表页失败', err)
+  }
+}
+
+/**
+ * 列表页自动续跑：从聊天页跳回后落到这里。先清会话标记（避免刷新时重复触发），
+ * 再重启半自动；startApply 会从 shared applied ids 读取已沟通岗位并跳过，天然幂等，
+ * 不会重复骚扰同一个候选人。
+ */
+async function autoResumeOnListPageIfNeeded(pageType: string): Promise<void> {
+  try {
+    const session = await readManualRunSession()
+    if (!shouldResumeOnListPage({
+      isListPage: pageType === 'search' || pageType === 'recommend' || pageType === 'detail',
+      session,
+    })) return
+    // 若期间用户又启动了全自动，半自动不再抢回控制权
+    const rt = await getRuntimeState().catch(() => null)
+    if (rt?.mode === 'autopilot') {
+      log(MOD, 'autoResumeOnListPage', '全自动正在运行，放弃半自动续跑')
+      await clearManualRunSession()
+      return
+    }
+    await clearManualRunSession()
+    log(MOD, 'autoResumeOnListPage', `从聊天页返回，自动续跑半自动沟通（mode=${session!.mode})`)
+    if (panelHost) showPanelToast(panelHost, '已回到岗位列表，继续批量沟通（已沟通岗位会自动跳过）', 'success')
+    // 等列表卡片渲染完成再启动扫描，避免拿到空 DOM
+    await new Promise((r) => setTimeout(r, 900))
+    // resumePagination=true：翻页重载 / 聊天页跳回都属于「同一轮续跑」，沿用已存游标，
+    // 否则每次重载都会把轮次/页码重置成第 1 轮第 1 页 → 永远翻不动。
+    void startApply(session!.mode, session!.filters ?? undefined, true)
+  } catch (err) {
+    logWarn(MOD, 'autoResumeOnListPage', '自动续跑失败', err)
+  }
+}
+
 // ------ Initialization ------
 async function init(): Promise<void> {
   logGroup(MOD, 'init')
@@ -392,6 +469,13 @@ async function init(): Promise<void> {
       }
     } else {
       log(MOD, 'init', 'AIbot 已被用户关闭：本次打开网页不重建浮窗、不自动展开、不启动 HR 助手')
+    }
+
+    // 半自动跨页面续跑：聊天页自动退回来源列表页，列表页自动续跑未完成的半自动任务。
+    // 用户主动关掉 bot（keepPanelHidden）时不接管，尊重显式停机意图。
+    if (!keepPanelHidden) {
+      void autoReturnFromChatIfNeeded(pageType)
+      void autoResumeOnListPageIfNeeded(pageType)
     }
 
     // 挤压布局：开关跨标签页同步；窗口变窄时自动退回浮层，避免把岗位列表压成一条
@@ -565,6 +649,199 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     })
     return true
   }
+  // 「只采集不投递」：自动翻页抓岗位 + 展开详情提 JD + 提技能，逐条存入采集库（退出不丢）；
+  // 绝不投递、不沟通、不评分、不进投递队列。用户用来分析「公司要什么技能」。
+  if (message.type === 'SCRAPE_JOBS') {
+    if (isScraping) {
+      sendResponse({ success: false, error: '正在采集中，请稍候' })
+      return true
+    }
+    const rawMax = message.payload?.maxJobs
+    const withDetail = message.payload?.withDetail !== false
+    const keyword = String(message.payload?.keyword || '').trim()
+    ;(async () => {
+      isScraping = true
+      try {
+        // 采集数量：优先用调用方传入值；没传则跟随「设置 → 单次扫描数量」。
+        // 0 = 不限制，绝不能把 0 吞成默认 20（旧 bug：设置改成 30/不限也不生效）。
+        let maxJobs: number
+        if (rawMax === undefined || rawMax === null) {
+          const configured = await getSetting<number>('maxScanCount', CONSERVATIVE_VALUES.maxScanCount)
+          maxJobs = Number.isFinite(configured) && configured > 0 ? configured : 0
+        } else {
+          const parsed = Number(rawMax)
+          maxJobs = Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+        }
+        if (!adapter) adapter = await getActivePlatform()
+        const pageType = adapter.detectPageType()
+        if (pageType === 'chat') {
+          sendResponse({ success: false, error: '当前是聊天页面，请切换到岗位列表或推荐页' })
+          return
+        }
+        // 等卡片渲染
+        for (let attempt = 0; attempt < 12; attempt++) {
+          if (adapter.parseJobCardsFromSearchPage().length > 0) break
+          await new Promise((r) => setTimeout(r, 500))
+        }
+        // 自动翻页：用平台适配器的多页滚动采集（与投递链路同款），会持续下滑加载更多
+        // 岗位直到采够 maxJobs 或页面挖尽。旧版只 parseJobCardsFromSearchPage() 取当前屏，
+        // 所以永远采不到第 2 页 —— 这就是「采集不会翻页」的根因。
+        // maxJobs=0（不限制）时也给一个安全上限，避免无限滚动卡死。
+        const collectLimit = maxJobs > 0 ? maxJobs : 200
+        // 翻页采集本身的内置延迟 + 采集节奏常量（见 scrape-pacer.ts）
+        const scrapePace = {
+          min: SCRAPE_PACE_MIN_MS,
+          max: SCRAPE_PACE_MAX_MS,
+          longMin: SCRAPE_LONG_REST_MIN_MS,
+          longMax: SCRAPE_LONG_REST_MAX_MS,
+        }
+        // 去重①：读取采集库里已采过的岗位，构造排除集合传给翻页采集。
+        // 兼容 collectJobCards 内部的多种 key 口径（裸 id / 平台:id / 公司:标题 等），
+        // 让 adapter 在下滑阶段就跳过旧岗位，只加载全新岗位去展开详情（省时 + 降风控）。
+        const existingJobs = await getScrapedJobs()
+        const excludeJobIds = buildExcludeIdSet(existingJobs)
+        log(MOD, 'SCRAPE_JOBS', `采集库已有 ${existingJobs.length} 条，作为去重排除集（${excludeJobIds.size} 个 key）`)
+        const cards = await adapter.collectJobCards(adapter.parseJobCardsFromSearchPage, {
+          maxJobs: collectLimit,
+          excludeJobIds,
+          onCountChange: (count) => {
+            if (panelHost) {
+              updatePanelContent(panelHost, {
+                mode: currentMode, status: 'scanning',
+                message: `正在下滑翻页加载岗位，已发现 ${count} 个新岗位…`,
+                filters: currentFilters, resumeMode: liepinResumeMode,
+              })
+            }
+          },
+          // 用户点「停止」时中止滚动采集
+          shouldCancel: () => !isScraping,
+        })
+        // 去重②：adapter 的 key 口径与采集库 jobIdentity 未必完全一致，
+        // 拿到结果后按 jobIdentity 再做一次批内去重（保底，绝不重复展开同一岗位）。
+        const dedupedCards: typeof cards = []
+        const seenBatch = new Set<string>()
+        for (const card of cards) {
+          const key = jobIdentity({ ...card, platform: adapter.id })
+          if (seenBatch.has(key)) continue
+          seenBatch.add(key)
+          dedupedCards.push(card)
+        }
+        const skipped = cards.length - dedupedCards.length
+        log(MOD, 'SCRAPE_JOBS', `翻页采集到 ${cards.length} 个岗位，批内去重去掉 ${skipped} 个重复，实采 ${dedupedCards.length} 个（上限=${collectLimit}，提详情=${withDetail}，间隔 ${scrapePace.min}-${scrapePace.max}ms）`)
+
+        const scraped: ScrapedJob[] = []
+        // 逐条增量落盘：采到一个就立刻写 chrome.storage.local，
+        // 中途关标签页 / 关浏览器 / 扩展重载导致 content script 销毁时，已采数据不丢。
+        // 旧版只在循环结束后一次性 addScrapedJobs(scraped)，慢节奏采集几分钟里退出全丢。
+        let savedAdded = 0
+        let riskStop = false
+        for (let index = 0; index < dedupedCards.length; index++) {
+          // ① 风控每岗位检测：出现验证码 / 操作频繁 / 封禁立即停，
+          //    已采到的先落盘不丢，避免带着风控提示继续点触发更严重的限制。
+          const risk = scanRisk(adapter.getRiskConfig?.())
+          if (risk) {
+            riskStop = true
+            logWarn(MOD, 'SCRAPE_JOBS', `检测到平台风控，暂停采集：${risk.message}`)
+            if (panelHost) showPanelToast(panelHost, risk.message, 'error')
+            break
+          }
+
+          // ② 人工节奏：随机间隔取代固定 250ms；每 5 个长休息一次。
+          if (index > 0) {
+            await randomDelay(scrapePace.min, scrapePace.max)
+            if (shouldLongRest(index)) {
+              await new Promise((r) => setTimeout(r, scrapePace.longMin + Math.random() * (scrapePace.longMax - scrapePace.longMin)))
+            }
+          }
+
+          const card = dedupedCards[index]
+          const enriched: ScrapedJob = {
+            ...card,
+            platform: adapter.id,
+            keyword,
+            scrapedAt: new Date().toISOString(),
+          }
+          if (withDetail) {
+            try {
+              // 下滑定位：先把目标卡片滚到视口中央并等待滚动完成（真人式下滑浏览）。
+              // 旧版只在每 3 个岗位 fire-and-forget 地 simulateScroll()，不等待也不针对
+              // 当前卡片，页面几乎不动、卡片常在视口外 → 详情展开失败。
+              const cardEl = (card.id
+                ? document.querySelector<HTMLElement>(`a[href*="${card.id.replace(/["\\]/g, '')}"]`)
+                : null) || document.querySelector<HTMLElement>('.job-card-box')
+              if (cardEl) {
+                cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                await new Promise((r) => setTimeout(r, 250 + Math.random() * 250))
+              } else if (shouldScroll(index)) {
+                // 找不到具体卡片元素时，退化为模拟下滑浏览，等它完成再继续
+                await simulateScroll()
+              }
+              // 鼠标随机移到卡片上，再点击展开，制造真人浏览轨迹
+              if (cardEl) randomMouseMove(cardEl)
+              const detail = await adapter.activateJobCard(card.url, card.id, card.title, card.companyName)
+              if (detail) {
+                const jd = await waitForJobDescription(detail, card.jobDescription || '', 1800)
+                if (jd && jd.length > (card.jobDescription || '').length) enriched.jobDescription = jd
+                await adapter.closeDetailPanel?.()
+              }
+            } catch (err) {
+              logWarn(MOD, 'SCRAPE_JOBS', `详情提取失败：${card.title}`, err)
+            }
+          }
+          // 结构化技能（本地规则，aiEnabled 时才调 AI）
+          try {
+            enriched.requirements = await analyzeJd(enriched)
+          } catch (err) {
+            logWarn(MOD, 'SCRAPE_JOBS', `技能解析失败：${card.title}`, err)
+          }
+          scraped.push(enriched)
+          // 立即落盘这一条（「自动保存」：任何时刻退出都不丢已采到的岗位）
+          const justAdded = await addScrapedJobs([enriched])
+          savedAdded += justAdded
+          if (panelHost) {
+            updatePanelContent(panelHost, {
+              mode: currentMode, status: 'scanning',
+              message: `模拟人工采集中 ${scraped.length}/${dedupedCards.length}（已自动保存 ${savedAdded}）：${card.title}`,
+              filters: currentFilters, resumeMode: liepinResumeMode,
+            })
+          }
+        }
+
+        // 循环内已逐条落盘；这里只再兜底一次（幂等去重，重复调用不会写重复数据），
+        // 确保任何异常分支漏掉的也能补存。added 用逐条累加的真实去重数。
+        const added = savedAdded + (await addScrapedJobs(scraped))
+        const total = await getScrapeCount()
+        log(MOD, 'SCRAPE_JOBS', `采集完成：新增 ${added} 条，库内共 ${total} 条${riskStop ? '（因风控提前停止）' : ''}`)
+        if (riskStop) {
+          // 风控中断不算成功：让 popup / 浮窗给出「已手动过验证再继续」的提示
+          if (panelHost) {
+            updatePanelContent(panelHost, {
+              mode: currentMode, status: 'done',
+              message: `采集已暂停：检测到平台校验。已采到 ${scraped.length} 条并保存，请手动完成验证后再继续。`,
+              filters: currentFilters, resumeMode: liepinResumeMode,
+            })
+          }
+          sendResponse({ success: false, error: '检测到平台校验（验证码 / 操作频繁），已暂停采集；已采到的岗位已保存，请手动完成验证后再继续。', collected: scraped.length, added, total, riskStopped: true, currentUrl: window.location.href })
+          return
+        }
+        if (panelHost) {
+          updatePanelContent(panelHost, {
+            mode: currentMode, status: 'done',
+            message: `采集完成：新增 ${added} 条，累计 ${total} 条。到「设置→导出」查看技能统计`,
+            filters: currentFilters, resumeMode: liepinResumeMode,
+          })
+          showPanelToast(panelHost, `已采集 ${added} 个岗位，未投递任何岗位`, 'success')
+        }
+        sendResponse({ success: true, collected: scraped.length, added, total, currentUrl: window.location.href })
+      } catch (err) {
+        logWarn(MOD, 'SCRAPE_JOBS', '采集失败', err)
+        sendResponse({ success: false, error: String(err) })
+      } finally {
+        isScraping = false
+      }
+    })()
+    return true
+  }
   if (message.type === 'COLLECT_PLATFORM_JOBS') {
     /** 必达模式：自动放宽可控的采集门槛，但技术栈 / 方向 / 黑名单硬约束继续生效 */
     const mustAchieve = message.payload?.mustAchieve === true
@@ -609,6 +886,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           filteredByBlacklist: 0,
           filteredByRelevance: 0,
           filteredByStack: 0,
+          filteredByLocation: 0,
           careerGate: describeCareerGate([]),
           targetStackLabels: [],
           pageCardTotal: 0,
@@ -772,6 +1050,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       let filteredByBlacklist = 0
       let filteredByRelevance = 0
       let filteredByStack = 0
+      let filteredByLocation = 0
       let filteredOther = 0
 
       for (const job of rawJobs) {
@@ -804,6 +1083,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             filteredByCareer++
           } else if (evalRes.reason?.includes('活跃度') || evalRes.reason?.includes('时间')) filteredByTime++
           else if (evalRes.reason?.includes('黑名单')) filteredByBlacklist++
+          // 地点单独计数：用户填了城市但搜索没带城市时，这一项会吃掉整页对口岗位。
+          // 单列出来才能在日志里一眼看清「卡在地点」，不再混进笼统的「其他条件」。
+          else if (evalRes.reason?.includes('工作地点')) filteredByLocation++
           else filteredOther++
           continue
         }
@@ -844,6 +1126,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         filteredByBlacklist,
         filteredByRelevance,
         filteredByStack,
+        filteredByLocation,
         careerGate: describeCareerGate(targetCareers),
         targetStackLabels: targetStacks.map((s) => STACK_LABELS[s]),
         pageCardTotal,
@@ -1023,6 +1306,8 @@ function filterJobs(jobs: JobCard[], filters: ApplyFilters): { passed: JobCard[]
 
     // 岗位名称硬闸门优先于所有其它条件
     if (!skip && gateActive && !isJobTitleAllowed(job.title, gateDirections).allowed) skip = true
+    // 没读到方向时也不能整页放行：主职能是采购 / 销售 / 客服的岗位照样不投
+    if (!skip && !gateActive && findDominantNonDevRole(job.title)) skip = true
 
     // 技术栈硬约束：填了「php 后台开发」就不要把 Java / 前端岗位投出去
     if (!skip && isCrossStackJob(job.title, filterStacks)) skip = true
@@ -1074,8 +1359,54 @@ function filterJobs(jobs: JobCard[], filters: ApplyFilters): { passed: JobCard[]
   return { passed, skipped }
 }
 
+/**
+ * 自动翻页决策（本页无论有没有岗位可投都会调用）。
+ * 返回 true 表示已导航到下一页、调用方应立即 return（不要 endManualRun / 不释放锁）；
+ * 返回 false 表示不翻页（游标收敛 / 用户停止 / 未开启），调用方走正常收尾。
+ *
+ * 关键是「本页 0 个岗位 / 全被筛掉」也必须翻页 —— 否则一直在第一个词第 1 页空转，
+ * AI 等后面的关键词永远搜不到，用户看到的就是「投几个就停 / 没自动翻页」。
+ */
+async function tryAutoPaginate(
+  pagination: ManualRunPagination | null,
+  appliedThisPage: number,
+  mode: 'batch' | 'recommend',
+  filters: ApplyFilters | undefined,
+): Promise<boolean> {
+  if (!pagination || runStopped) return false
+  const next = planNextPage(pagination, appliedThisPage)
+  if (!next) {
+    log(MOD, 'startApply', `翻页游标收敛：已跑 ${pagination.round} 轮 / 连续空页 ${pagination.emptyRounds}，本轮停止`)
+    await clearManualPagination()
+    return false
+  }
+  const cityCode = parseTargetCity(currentFilters.locations)?.code ?? null
+  const nextUrl = buildManualPageUrl(adapter.id, next.keyword, next.page, cityCode)
+  await saveManualPagination({
+    ...pagination,
+    keywordIndex: Math.max(0, pagination.keywords.indexOf(next.keyword)),
+    page: next.page,
+    round: next.round,
+    emptyRounds: appliedThisPage > 0 ? 0 : pagination.emptyRounds + 1,
+    totalApplied: pagination.totalApplied + appliedThisPage,
+  })
+  await saveManualRunSession({ sourceUrl: nextUrl, mode, filters: filters ?? currentFilters })
+  log(MOD, 'startApply', `自动翻页 → 第 ${next.round} 轮【${next.keyword}】第 ${next.page} 页：${nextUrl}`)
+  void reportBatchProgress({
+    status: 'scanning',
+    message: `本页无更多可投，自动换【${next.keyword}】第 ${next.page} 页继续…`,
+  }).catch(() => {})
+  if (panelHost) showPanelToast(panelHost, `换【${next.keyword}】第 ${next.page} 页继续沟通…`, 'info')
+  window.location.href = nextUrl
+  return true
+}
+
 // ------ Apply Logic ------
-async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): Promise<void> {
+async function startApply(
+  mode: 'batch' | 'recommend',
+  filters?: ApplyFilters,
+  resumePagination = false,
+): Promise<void> {
   if (isApplying) {
     log(MOD, 'startApply', 'Ignored — already applying')
     return
@@ -1138,6 +1469,28 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
 
   log(MOD, 'startApply', `Resume: ${defaultResume.name} (skills=${defaultResume.structuredData?.skills?.length})`)
 
+  // 跨页面续跑：Boss 点「立即沟通」在部分路径下会整页跳到 /web/geek/chat，直接销毁
+  // 本 content script 上下文，内存里的 for 循环与 returnToJobListAfterChat() 都来不及跑。
+  // 这里把「本次半自动正在跑 + 来源列表页 + 参数」落盘，供新页面 init() 自动跳回并续跑。
+  await saveManualRunSession({
+    sourceUrl: window.location.href,
+    mode,
+    filters,
+  })
+  log(MOD, 'startApply', `半自动续跑会话已保存：${mode} @ ${window.location.href}`)
+
+  // 自动翻页：首次启动建立游标；翻页重载续跑则沿用已存游标（含轮次/关键词位置）。
+  const autoPagination = await getSetting<boolean>('manualAutoPagination', true)
+  let pagination: ManualRunPagination | null = null
+  if (autoPagination) {
+    pagination = resumePagination
+      ? await readManualPagination()
+      : createPagination(parseKeywords(filters.jobTitles))
+    if (!pagination) pagination = createPagination(parseKeywords(filters.jobTitles))
+    await saveManualPagination(pagination)
+    log(MOD, 'startApply', `自动翻页游标：第 ${pagination.round} 轮 / ${pagination.keywords[pagination.keywordIndex]} / 第 ${pagination.page} 页`)
+  }
+
   // 读取用户配置的「单次扫描数量」。<=0 表示不限制（扫描到页面无更多为止）。
   const maxScanCount = await getSetting<number>('maxScanCount', CONSERVATIVE_VALUES.maxScanCount)
   const maxJobs = maxScanCount > 0 ? maxScanCount : undefined
@@ -1162,6 +1515,9 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
 
   if (allJobs.length === 0) {
     log(MOD, 'startApply', 'No job cards found on page')
+    // 本页一张卡片都没有也算空页：先尝试翻页换关键词，别在第一个词上空转
+    const paged = await tryAutoPaginate(pagination, 0, mode, filters)
+    if (paged) return
     updatePanelContent(panelHost!, {
       mode: currentMode,
       status: 'idle',
@@ -1184,6 +1540,9 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
 
   if (jobs.length === 0) {
     log(MOD, 'startApply', `All ${allJobs.length} jobs filtered out`)
+    // 本页 20 个全被筛掉也是空页 → 翻到下一个关键词继续（现场「投几个就停」的直接原因）
+    const paged = await tryAutoPaginate(pagination, 0, mode, filters)
+    if (paged) return
     updatePanelContent(panelHost!, {
       mode: currentMode,
       status: 'idle',
@@ -1249,6 +1608,10 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
 
   for (const job of jobs) {
     if (!isApplying) break
+
+    // 兜底守卫：上一岗位（无论成功/未确认）若把页面跳到了聊天页，先退回列表页再继续，
+    // 否则 activateJobCard 在聊天页找不到卡片，后面每个岗位都失败 → 「投两个就卡住」。
+    await returnToJobListAfterChat()
 
     // Check risk on every iteration — rate limits or captchas may appear
     // mid-run after a few successful communications. When any risk is
@@ -1448,6 +1811,10 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
         const applied = await agentApplyToJob(job, evaluatedMatch)
         if (applied) { appliedCount++; await incrementCounter() }
       }
+      // 半自动旧版没有现场复原：Boss 点「立即沟通」打开的聊天弹窗 + body 锁滚动
+      // 会残留，挡住列表卡片，导致下一个岗位 activateJobCard 失败 —— 正是
+      // 「投两个就跳沟通页卡住」。复用全自动同款 cleanupUi 关弹窗/解锁滚动/解除遮罩。
+      await cleanupUi(adapter).catch(() => {})
     }
 
     // Delay between processing
@@ -1455,6 +1822,12 @@ async function startApply(mode: 'batch' | 'recommend', filters?: ApplyFilters): 
   }
 
   log(MOD, 'startApply', `Done: ${matchedCount} matched / ${processedCount} processed / ${jobs.length} total`)
+
+  // ── 自动翻页续跑 ──
+  // 本页投递完、且不是用户主动停止时，若还有下一站就导航过去接着投。
+  // 返回 true 表示已导航，立即 return —— 不 endManualRun / 不释放锁 / 不通知 popup 结束。
+  if (await tryAutoPaginate(pagination, appliedCount, mode, filters)) return
+
   // When the UI says the run is complete, a new run must be accepted immediately.
   isApplying = false
   const finishedByStop = runStopped
@@ -1554,6 +1927,41 @@ function reportUnverifiedApply(job: JobCard, verification: ApplyVerification, pa
   logWarn(MOD, path, `Apply not confirmed: ${job.title} - ${verification.reason}`)
 }
 
+/**
+ * 投递一个岗位后，Boss 点「立即沟通」有时会整页跳到聊天页（URL 变成 /web/geek/chat/...）。
+ * content script 随之停留在聊天页 DOM，批量循环里下一个岗位再调 activateJobCard()
+ * 必然在聊天页找不到岗位卡片 → 后续全部失败，用户看到的就是「投两个就跳沟通页卡住不动」。
+ *
+ * 这里在单个岗位投递收尾后检测：只要当前页已经不是列表/详情/推荐页（是聊天页），
+ * 就用 history.back() 退回刚才的列表页，并轮询等列表卡片重新渲染。
+ * 只在「确实跳走了」时动作，正常弹窗沟通（URL 不变）零影响。
+ */
+async function returnToJobListAfterChat(): Promise<void> {
+  if (typeof window === 'undefined') return
+  const pageType = adapter?.detectPageType?.()
+  const isChat = pageType === 'chat' || isChatPageUrl(window.location.href)
+  if (!isChat) return
+  log(MOD, 'returnToJobListAfterChat', '页面跳到了聊天页，自动返回职位列表继续批量沟通')
+  try {
+    window.history.back()
+  } catch {
+    return
+  }
+  // 轮询等待回到列表页（最多 ~6 秒）。Boss 是 SPA，路由切回后卡片很快重渲染。
+  for (let i = 0; i < 24; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    const t = adapter?.detectPageType?.()
+    if (t !== 'chat' && !isChatPageUrl(window.location.href)) {
+      // 再确认列表卡片确实出现，避免停在空壳页
+      try {
+        if ((adapter?.parseJobCardsFromSearchPage?.()?.length ?? 0) > 0) return
+      } catch { /* 解析器异常时按页面类型判断，继续轮询 */ }
+      if (t === 'search' || t === 'recommend') return
+    }
+  }
+  logWarn(MOD, 'returnToJobListAfterChat', '返回列表页超时，后续岗位可能无法定位卡片')
+}
+
 async function applyToJob(job: JobCard, match: MatchResult, preOpenedDetail?: HTMLElement | null): Promise<boolean> {
   log(MOD, 'applyToJob', `Applying: ${job.title} @ ${job.companyName} (score=${match.score})`)
 
@@ -1631,6 +2039,8 @@ async function applyToJob(job: JobCard, match: MatchResult, preOpenedDetail?: HT
     // Track as applied (chrome.storage.local — accessible cross-context)
     await addSharedAppliedJobId(job.id)
     log(MOD, 'applyToJob', `Applied & tracked: ${job.title} @ ${job.companyName} (${verification.reason})`)
+    // 若点击「立即沟通」整页跳到了聊天页，先退回列表页，保证下一个岗位还能定位卡片
+    await returnToJobListAfterChat()
     return true
   } else {
     // Show button texts in panel so user can see what's available
@@ -1820,6 +2230,8 @@ async function agentApplyToJob(job: JobCard, match: MatchResult): Promise<boolea
   }
   await clearApplyRun(job.id)
   log(MOD, 'agentApplyToJob', `Done: ${job.title}`)
+  // 若整页跳到了聊天页，退回列表页，保证批量循环下一个岗位还能定位卡片
+  await returnToJobListAfterChat()
   return true
 }
 
@@ -2087,6 +2499,10 @@ export function startChatCopilotObserver(): void {
 }
 
 function stopApply(): void {
+  // 用户主动停止：无论当前是否处于投递循环，都先清掉续跑/翻页标记，
+  // 防止整页跳转或翻页重载后又在列表页自动重启（可能是别的 tab 发来的停止）
+  void clearManualRunSession()
+  void clearManualPagination()
   if (!isApplying) return
   isApplying = false
   runStopped = true

@@ -9,7 +9,7 @@ import {
   getPlatformsMeta,
 } from '../shared/platform'
 import {
-  LayoutDashboard, FileText, ListChecks, Settings2, Bot, Sparkles, PanelRight,
+  LayoutDashboard, FileText, ListChecks, Settings2, Bot, Sparkles, PanelRight, GraduationCap,
 } from 'lucide-react'
 import logoUrl from '../assets/logo-transparent.png'
 import PlatformShortcuts from './components/PlatformShortcuts'
@@ -21,6 +21,7 @@ import {
   subscribeRuntimeState,
   type AssistantRuntimeState,
 } from '../shared/runtime-state'
+import { broadcastExecuteStop } from '../shared/agent/stop-broadcast'
 
 installGlobalErrorCapture()
 // 安全阀档位初始化（首次安装写保守档，老用户标记 custom 不覆盖）
@@ -32,6 +33,7 @@ const Butler = lazy(() => import('./pages/Butler'))
 const Resumes = lazy(() => import('./pages/Resumes'))
 const Tracker = lazy(() => import('./pages/Tracker'))
 const Settings = lazy(() => import('./pages/Settings'))
+const Interview = lazy(() => import('./pages/Interview'))
 type ToastState = {
   visible: boolean
   message: string
@@ -126,6 +128,7 @@ const TABS = [
   { id: 'butler', label: '管家', icon: <Bot className="w-4 h-4" /> },
   { id: 'resumes', label: '简历', icon: <FileText className="w-4 h-4" /> },
   { id: 'tracker', label: '追踪', icon: <ListChecks className="w-4 h-4" /> },
+  { id: 'interview', label: '面试答题', icon: <GraduationCap className="w-4 h-4" /> },
   { id: 'settings', label: '设置', icon: <Settings2 className="w-4 h-4" /> },
 ]
 
@@ -388,17 +391,80 @@ export default function App() {
     await setSetting('platformOverride', value)
   }
 
+  // 只采集岗位（不投递 / 不沟通 / 不评分 / 不进队列）——用于分析公司要什么技能
+  const handleScrapeJobs = async (maxJobs: number, withDetail: boolean) => {
+    showToast('正在采集岗位…', 'info')
+    try {
+      const preferred = platformOverride !== 'auto'
+        ? platformOverride
+        : inferPlatformIdFromName(effectivePlatformName) ?? undefined
+      let targetTab: chrome.tabs.Tab | undefined
+      if (activeTabId) {
+        try { targetTab = await chrome.tabs.get(activeTabId) } catch { /* tab 关闭 */ }
+      }
+      if (!targetTab?.id || !/^https?:/i.test(targetTab.url ?? '')) {
+        targetTab = await findSupportedBossTab(preferred)
+      }
+      if (!targetTab?.id) {
+        showToast('未找到招聘页面，请先打开 Boss / 猎聘等岗位列表页', 'warning')
+        return
+      }
+      const response = await sendMessageWithRecovery(targetTab.id, {
+        type: 'SCRAPE_JOBS',
+        payload: { maxJobs, withDetail },
+      }) as { success?: boolean; error?: string; added?: number; total?: number } | undefined
+      if (!response?.success) {
+        showToast(response?.error || '采集失败，请确认在岗位列表页', 'warning')
+        return
+      }
+      showToast(`已采集 ${response.added ?? 0} 个岗位（累计 ${response.total ?? 0}），未投递。到「设置→导出」看技能统计`, 'success')
+    } catch (error) {
+      log(MOD, 'handleScrapeJobs', 'Failed', error)
+      showToast('采集失败，请重试', 'error')
+    }
+  }
+
   const handleStopApply = async () => {
     showToast('正在停止…', 'info')
+    let stopped = false
     try {
-      // 优先使用启动时记录的 tabId，避免重新查找时找不到
-      const tabId = runningTabId
-      if (!tabId) throw new Error('未找到运行中的页面')
-      await sendMessageWithRecovery(tabId, { type: 'EXECUTE_STOP' })
-      showToast('已发送停止指令', 'success')
+      // 快路径：优先发给启动时记录的 tabId（最精准）。
+      // 注意这里不能因为拿不到 tabId 就抛错并中断 —— 从网页浮窗启动、或
+      // popup 关闭重开后，这个局部 state 会丢失，但投递其实还在跑。
+      if (runningTabId) {
+        try {
+          await sendMessageWithRecovery(runningTabId, { type: 'EXECUTE_STOP' })
+          stopped = true
+        } catch (error) {
+          log(MOD, 'handleStopApply', 'Stop via recorded tab failed, will broadcast', error)
+        }
+      }
+
+      // 兜底：广播给所有招聘站 tab。content 的 stopApply() 有幂等保护，
+      // 只有真正运行中的那个 tab 会响应，其余 tab 收到是空操作。
+      const patterns = getSupportedUrlPatterns()
+      const result = await broadcastExecuteStop(patterns, {
+        queryTabs: (query) => chrome.tabs.query(query),
+        sendMessage: (tabId, message) => chrome.tabs.sendMessage(tabId, message),
+      })
+      if (result.delivered > 0) stopped = true
+      log(MOD, 'handleStopApply', 'Stop broadcast done', {
+        recordedTabId: runningTabId,
+        delivered: result.delivered,
+        attempted: result.attempted,
+      })
+
+      // 无论走哪条路径，都把 UI 状态与锁复位，避免「停止」按钮卡在运行态。
       setApplyRunning(false)
       setRunningTabId(null)
       void chrome.runtime.sendMessage({ type: 'RUNTIME_RELEASE', payload: { mode: 'manual' } }).catch(() => {})
+
+      if (stopped) {
+        showToast('已发送停止指令', 'success')
+      } else {
+        // 没有任何 tab 应答：多半投递已自然结束，或没有打开的招聘页面。
+        showToast('未找到正在运行的投递页面，如已停止请忽略', 'warning')
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误'
       log(MOD, 'handleStopApply', 'Failed to stop', error)
@@ -474,6 +540,7 @@ export default function App() {
           <Dashboard
             onStartApply={handleStartApply}
             onStopApply={handleStopApply}
+            onScrapeJobs={handleScrapeJobs}
             applyRunning={applyRunning}
             runtime={runtime}
           />
@@ -486,6 +553,7 @@ export default function App() {
         {activeTab === 'butler' && <Butler />}
         {activeTab === 'resumes' && <Resumes />}
         {activeTab === 'tracker' && <Tracker />}
+        {activeTab === 'interview' && <Interview />}
         {activeTab === 'settings' && <Settings />}
       </Suspense>
       <Toast

@@ -50,6 +50,11 @@ export interface EnsureTabOptions {
    * 下一个任务就落在没有岗位卡片的页面上，报「未找到对应岗位卡片」并反复清空队列。
    */
   requireListPage?: boolean
+  /**
+   * 用户在「设置 → 工作地点」指定的目标城市（Boss 用城市码定位搜索页）。
+   * 传入后，搜索 URL 会带上 city 参数，避免「岗位名对了但城市不对 → 事后全被筛掉」。
+   */
+  city?: import('./city-codes').CityCode | null
 }
 
 /** 显式参数优先，否则由设置决定 */

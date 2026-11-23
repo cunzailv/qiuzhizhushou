@@ -41,6 +41,7 @@
   ],
   "permissions": [
     "storage",
+    "unlimitedStorage",
     "alarms",
     "notifications",
     "tabs",

@@ -33,6 +33,9 @@ export interface PluginSettings {
   // 单次扫描（采集）的最大岗位数量。0 表示不限制（扫描到页面无更多为止）。
   maxScanCount: number
 
+  // 半自动跑完当前页后是否自动翻页 / 换关键词继续投，直到连续空页或达上限。
+  manualAutoPagination: boolean
+
   // Apply mode
   applyMode: 'batch' | 'recommend'
 
@@ -64,6 +67,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   aiEnabled: false,
   panelState: 'expanded',
   liepinResumeMode: false,
+  manualAutoPagination: true,
   enableAiMatch: true,
   interviewReminder: true,
   reminderMinutes: 30,

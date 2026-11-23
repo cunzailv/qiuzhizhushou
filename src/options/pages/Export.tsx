@@ -5,13 +5,15 @@ import { Badge } from '../../components/ui/badge'
 import { Toast } from '../../components/ui/toast'
 import { getAllApplications } from '../../shared/db/application-store'
 import { exportApplications, downloadAndMergeJobs } from '../../shared/export'
+import { getScrapedJobs, aggregateSkillFrequencies, clearScrapedJobs, type ScrapedJob } from '../../shared/db/job-scrape-store'
 import type { Application } from '../../shared/types/application'
 import { APPLICATION_STATUS_LABELS } from '../../shared/types/application'
 import { formatDateShort } from '../../shared/utils/date'
-import { Download, FileSpreadsheet, FileText, Filter, Users } from 'lucide-react'
+import { Download, FileSpreadsheet, FileText, Filter, Users, Database, Trash2 } from 'lucide-react'
 
 export default function Export() {
   const [applications, setApplications] = useState<Application[]>([])
+  const [scrapedJobs, setScrapedJobs] = useState<ScrapedJob[]>([])
   const [filterStatus, setFilterStatus] = useState<string>('all')
   const [format, setFormat] = useState<'csv' | 'xlsx'>('xlsx')
   const [toast, setToast] = useState<{ visible: boolean; message: string; type: 'success' | 'error' | 'warning' | 'info' }>({ visible: false, message: '', type: 'info' })
@@ -21,8 +23,61 @@ export default function Export() {
   }, [])
 
   async function loadData() {
-    const apps = await getAllApplications()
+    const [apps, scraped] = await Promise.all([getAllApplications(), getScrapedJobs()])
     setApplications(apps)
+    setScrapedJobs(scraped)
+  }
+
+  const skillFreq = aggregateSkillFrequencies(scrapedJobs)
+
+  function downloadCsv(fileName: string, headers: string[], rows: string[][]) {
+    const esc = (v: string) => `"${String(v).replace(/"/g, '""')}"`
+    const csv = [headers, ...rows].map((r) => r.map(esc).join(',')).join('\r\n')
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fileName
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function handleExportScraped() {
+    if (scrapedJobs.length === 0) {
+      showToast('采集库为空，请先在概览页采集岗位', 'warning')
+      return
+    }
+    const headers = ['采集时间', '岗位名称', '公司名称', '薪资', '工作地点', '经验', '学历', '技能(全部)', '必须技能', '加分技能', '职责', '硬性要求', '标签', '平台', '岗位链接', 'JD全文']
+    const rows = scrapedJobs.map((j) => [
+      formatDateShort(j.scrapedAt), j.title, j.companyName, j.salary, j.location,
+      j.experience, j.education,
+      (j.requirements?.skills || []).map((s) => s.skill).join('、'),
+      (j.requirements?.skills || []).filter((s) => s.required).map((s) => s.skill).join('、'),
+      (j.requirements?.niceToHave || []).join('、'),
+      (j.requirements?.responsibilities || []).join('；'),
+      (j.requirements?.hardRequirements || []).join('；'),
+      (j.tags || []).join('、'), j.platform || '', j.url || '', j.jobDescription || '',
+    ])
+    downloadCsv(`岗位采集库_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
+    showToast(`已导出 ${scrapedJobs.length} 个岗位`, 'success')
+  }
+
+  function handleExportSkills() {
+    if (skillFreq.length === 0) {
+      showToast('暂无技能统计，请先采集岗位', 'warning')
+      return
+    }
+    const rows = skillFreq.map((s) => [s.skill, String(s.count), String(s.requiredCount), `${Math.round(s.count / scrapedJobs.length * 100)}%`])
+    downloadCsv(`技能需求统计_${new Date().toISOString().slice(0, 10)}.csv`, ['技能', '出现岗位数', '必须项岗位数', '占比'], rows)
+    showToast(`已导出 ${skillFreq.length} 项技能统计`, 'success')
+  }
+
+  async function handleClearScraped() {
+    if (scrapedJobs.length === 0) return
+    if (!window.confirm(`确定清空采集库（${scrapedJobs.length} 个岗位）？此操作不可恢复。`)) return
+    await clearScrapedJobs()
+    setScrapedJobs([])
+    showToast('采集库已清空', 'success')
   }
 
   const filtered = filterStatus === 'all'
@@ -234,6 +289,88 @@ export default function Export() {
           </div>
         </Card>
       )}
+
+      {/* 岗位采集库（只采集不投递） */}
+      <Card className="p-6">
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2">
+            <Database className="w-5 h-5 text-primary-light" />
+            <h3 className="text-lg font-medium text-text-primary">岗位采集库（只采集不投递）</h3>
+            <Badge>{scrapedJobs.length} 个岗位</Badge>
+          </div>
+          {scrapedJobs.length > 0 && (
+            <button onClick={handleClearScraped} className="flex items-center gap-1 px-2 py-1 text-xs rounded-lg text-text-muted hover:text-red-400 transition-colors">
+              <Trash2 className="w-3.5 h-3.5" /> 清空
+            </button>
+          )}
+        </div>
+        <p className="text-sm text-text-secondary mb-4">
+          在概览页点「只采集岗位」抓取的岗位（含 JD 技能）。这些岗位没有投递、不占每日额度，仅用于分析市场需求。
+        </p>
+
+        {scrapedJobs.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-surface-hairline p-6 text-center text-sm text-text-muted">
+            采集库为空。到插件概览页点「只采集岗位（不投递）」开始抓取。
+          </div>
+        ) : (
+          <>
+            {/* 技能需求 Top 榜 */}
+            {skillFreq.length > 0 && (
+              <div className="mb-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-sm font-medium text-text-secondary">技能需求 Top（出现于多少个岗位）</h4>
+                  <button onClick={handleExportSkills} className="flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg bg-surface-dark text-text-muted hover:text-text-primary transition-colors">
+                    <Download className="w-3.5 h-3.5" /> 导出技能统计
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {skillFreq.slice(0, 30).map((s) => (
+                    <span key={s.skill} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-dark text-xs">
+                      <span className="text-text-primary">{s.skill}</span>
+                      <span className="text-primary-light">{s.count}</span>
+                      {s.requiredCount > 0 && <span className="text-text-muted" title="作为必须项的岗位数">必{s.requiredCount}</span>}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex gap-2 mb-4">
+              <button onClick={handleExportScraped} className="flex items-center gap-1.5 px-3 py-2 text-xs rounded-lg bg-surface-dark text-primary-light hover:opacity-90 transition-opacity">
+                <Download className="w-3.5 h-3.5" /> 导出全部岗位 CSV（含技能）
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-text-muted border-b border-surface-hairline">
+                    <th className="text-left py-2 pr-4">岗位</th>
+                    <th className="text-left py-2 pr-4">公司</th>
+                    <th className="text-left py-2 pr-4">技能</th>
+                    <th className="text-left py-2 pr-4">薪资</th>
+                    <th className="text-left py-2 pr-4">地点</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scrapedJobs.slice(0, 30).map((j) => (
+                    <tr key={`${j.platform}:${j.id}`} className="border-b border-surface-hairline">
+                      <td className="py-2 pr-4 text-text-primary">{j.title}</td>
+                      <td className="py-2 pr-4 text-text-secondary">{j.companyName}</td>
+                      <td className="py-2 pr-4 text-text-secondary max-w-[240px] truncate" title={(j.requirements?.skills || []).map((s) => s.skill).join('、')}>
+                        {(j.requirements?.skills || []).map((s) => s.skill).join('、') || '—'}
+                      </td>
+                      <td className="py-2 pr-4 text-text-secondary">{j.salary}</td>
+                      <td className="py-2 pr-4 text-text-secondary">{j.location}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {scrapedJobs.length > 30 && <p className="text-xs text-text-muted mt-2">表格只预览前 30 条（与采集数量无关）；导出 CSV 含全部 {scrapedJobs.length} 条。</p>}
+            </div>
+          </>
+        )}
+      </Card>
 
       <Toast {...toast} onClose={() => setToast({ ...toast, visible: false })} />
     </div>

@@ -15,6 +15,15 @@
 //
 // 设计上刻意做成零依赖纯函数：job-filter / job-relevance / content / background 都能引用，
 // 不会和 job-filter 形成循环引用。
+//
+// 用户第四轮反馈：「海投还是有点问题 java 开发 跟我填的 php开发没有关系呀」。
+// 旧链路把「跨技术栈否决」放在 stack-guard 里，只有采集层 evaluateJobCandidate
+// 传对 targetStacks 时才生效；后台认领层 / 页面执行层只调 isJobTitleAllowed，
+// 于是方向族谱 5.1 把「Java后端」当同族放行后，三层全都拦不住，历史队列里的
+// Java 岗照样被投出去。这里把「方向里写了哪个栈」纳入硬闸门本身，
+// 不依赖任何调用方传参，采集 / 认领 / 执行三层一视同仁。
+
+import { detectTechStacks, STACK_LABELS, type TechStack } from './stack-guard'
 
 /** 硬闸门判定结论 */
 export interface CareerGateVerdict {
@@ -29,7 +38,7 @@ export interface CareerGateVerdict {
  * 例如「AI产品经理」「PHP销售工程师」「WMS 产品经理」。
  */
 export const NON_DEV_ROLE_RE =
-  /(产品经理|产品总监|产品专员|产品助理|产品负责人|产品策划|产品顾问|产品运营|运营经理|运营总监|运营专员|运营主管|用户运营|内容运营|活动运营|新媒体运营|电商运营|社区运营|游戏运营|数据运营|市场营销|市场专员|市场经理|市场总监|品牌经理|公关|商务经理|商务专员|商务拓展|渠道经理|客户经理|客户成功|大客户经理|销售|电销|招商|电话销售|客服|客户支持|售后服务|售后|售前顾问|售前|技术支持|课程顾问|招生顾问|咨询顾问|讲师|培训师|教师|助教|行政|前台|人事|人力资源|招聘专员|招聘顾问|猎头|财务|会计|出纳|审计|法务|律师|设计师|视觉设计|ui设计|平面设计|空间设计|美工|文案|编辑|主播|编导|记者|项目经理|项目助理|项目主管|秘书|跟单|采购|物流|仓储|质检|翻译|院长|医生|护士|药师|心理咨询|理财顾问|保险经纪|房产中介|置业顾问|保安|保洁|司机|骑手|外卖|普工|操作工|店员|导购|地推|兼职刷单)/i
+  /(产品经理|产品总监|产品专员|产品助理|产品负责人|产品策划|产品顾问|产品运营|运营经理|运营总监|运营专员|运营主管|用户运营|内容运营|活动运营|新媒体运营|电商运营|社区运营|游戏运营|数据运营|市场营销|市场专员|市场经理|市场总监|品牌经理|公关|商务经理|商务专员|商务拓展|渠道经理|客户经理|客户成功|大客户经理|销售|电销|招商|电话销售|客服|客户支持|售后服务|售后|售前顾问|售前|技术支持|课程顾问|招生顾问|咨询顾问|讲师|培训师|教师|助教|行政|前台|人事|人力资源|招聘专员|招聘顾问|猎头|财务|会计|出纳|审计|法务|律师|设计师|视觉设计|ui设计|平面设计|空间设计|美工|文案|编辑|主播|编导|记者|项目经理|项目助理|项目主管|秘书|跟单|采购|物流|仓储|质检|翻译|院长|医生|护士|药师|心理咨询|理财顾问|保险经纪|房产中介|置业顾问|保安|保洁|司机|骑手|外卖|普工|操作工|店员|导购|地推|兼职刷单|运营|招聘|\bhr\b|供应链|寻源|买手)/i
 
 /**
  * 强开发语义词。用于区分「岗位主职能是开发」与「只是含工程师三个字的销售岗」。
@@ -92,6 +101,9 @@ export function matchesCareerFamily(
   jobTitle: string,
   targetCareers: readonly string[] | null | undefined,
 ): boolean {
+  // 主职能是非开发岗时，不许靠「后端 / AI」等前置修饰词混进方向族谱。
+  // 「后端采购工程师」曾经就是因为族谱只看「后端」二字被判成同族。
+  if (findDominantNonDevRole(jobTitle)) return false
   const main = cleanMainTitle(jobTitle)
   const dirs = (targetCareers || []).map(cleanKey).filter(Boolean)
   if (!main || dirs.length === 0) return false
@@ -128,7 +140,8 @@ export function matchesCareerFamily(
   // 5.1 历史假阴性：方向只写「后台 / 后端 / 全栈」时，
   //     「PHP开发工程师」「Java后端」这类只写语言栈、不写「后端」二字的岗位
   //     也必须算同族，否则会退回「搜后台却一个岗位都投不了」的老问题。
-  //     跨栈（方向锁定 PHP 却投 Java）由 stack-guard 独立硬拦，这里不管。
+  //     跨栈（方向锁定 PHP 却投 Java）由上面的 3.5 与 stack-guard 双重硬拦，
+  //     这里只负责「同义不同字」的族谱放行。
   if (/(后端|后台|服务端|backend|server|全栈|fullstack)/.test(dirText) &&
       /(php|laravel|thinkphp|swoole|java|spring|python|django|flask|golang|go语言|node|nestjs|\.net|c#|ruby|rust)/.test(main)) {
     return true
@@ -189,13 +202,71 @@ export function describeCareerGate(targetCareers: readonly string[] = []): strin
 }
 
 /**
+ * 找出「占据主职能」的非开发职能词。
+ *
+ * 用户第五轮反馈：投了「后端采购工程师（IC/耳机/移动电源）」。旧版第 2 步
+ * 只要标题里出现任一强开发语义词（后端 / 开发 / 研发 …）就整体豁免职能词否决，
+ * 「后端采购工程师」因为蹭了「后端」二字，采购职能被放过；后面的方向族谱
+ * 又只认「后端」二字，于是采购岗被判成后端同族，三层全放行。
+ *
+ * 判据：职能词**之后**还能不能再读到强开发语义词。
+ *  - 「后端采购工程师」「AI运营专家」→ 职能词之后只剩「工程师 / 专家」⇒ 主职能不符；
+ *  - 「销售系统开发工程师」「采购系统开发工程师」→ 职能词之后有「开发」⇒
+ *    是给该业务系统做开发，主职能仍是开发，放行交给族谱判定。
+ * 括号里的补充说明由 cleanMainTitle 去掉，「PHP开发工程师（销售系统方向）」不会被误杀。
+ */
+export function findDominantNonDevRole(jobTitle: string): string | null {
+  const main = cleanMainTitle(jobTitle)
+  // 「招聘AI全栈开发专家」是 HR 招人的岗，不是做 AI 全栈开发；标题里
+  // 被招的职位名带「开发 / 全栈」，上面的通用规则会被它洗白。
+  // 只有当「招聘」后面确实跟着系统 / 平台 / 模块等被开发的对象时
+  // （「招聘系统开发工程师」）才算开发岗。
+  if (/^招聘/.test(main) && !/(系统|平台|模块|软件|工具)/.test(main.slice(2))) return '招聘'
+  const hit = main.match(NON_DEV_ROLE_RE)
+  if (!hit || hit.index === undefined) return null
+  const after = main.slice(hit.index + hit[0].length)
+  return STRONG_DEV_ROLE_RE.test(after) ? null : hit[0]
+}
+
+/**
+ * 跨技术栈硬否决：方向里明确写出的栈就是白名单，
+ * 岗位标题里出现任何白名单之外的栈都不算对口。
+ *
+ * - 只认「用户填写的方向文本」，不掺简历技能：简历里「熟悉 Vue」不该把前端锁成方向；
+ * - 标题用 cleanMainTitle 后的主部，括号里的补充说明（「…（Go）」）不参与判定；
+ * - 通用岗位（「后端开发工程师」「全栈开发工程师」）不带具体栈，照常放行；
+ * - 方向里没写任何栈（例如只填「后端开发」）时不启用，不越权替用户锁语言。
+ *
+ * 返回 null 表示这道闸没意见，交给后续族谱判定。
+ */
+export function crossTechStackVerdict(
+  mainTitle: string,
+  careers: readonly string[],
+): CareerGateVerdict | null {
+  const dirText = careers.map(cleanKey).join('')
+  const allowedStacks: TechStack[] = detectTechStacks(dirText)
+  if (allowedStacks.length === 0) return null
+
+  const jobStacks = detectTechStacks(mainTitle)
+  const foreign = jobStacks.filter((s) => !allowedStacks.includes(s))
+  if (foreign.length === 0) return null
+
+  return {
+    allowed: false,
+    reason: `岗位属于 ${foreign.map((s) => STACK_LABELS[s]).join(' / ')} 技术栈，与你填写的方向（${careers.join(' / ')}）不符`,
+  }
+}
+
+/**
  * 岗位名称硬闸门：这个岗位标题，是否属于用户填写的求职方向。
  *
  * 判定顺序：
- *  1. 用户没填方向 → 不擅自否决（保持「全量职业」语义）；
- *  2. 标题主部命中非开发职能，且用户方向里没写这个职能 → 否决；
- *     若标题同时有强开发语义（「XX系统开发工程师」），视为开发岗继续判断；
+ *  1. 用户没填方向 → 不擅自限制职业，但采购 / 销售 / 客服这类主职能岗仍不投；
+ *  2. 标题主部的「主职能」是非开发职能，且用户方向里没写这个职能 → 否决；
+ *     职能词之后还带「开发 / 研发」的（「销售系统开发工程师」）才算开发岗；
  *  3. 用户方向本身是非开发职能（例如他就要找「产品经理」）→ 按职能词严格匹配；
+ *  3.5 方向里明确写了技术栈（php / 前端 / AI …）→ 标题里出现其它栈一律否决，
+ *      不依赖调用方传参，采集 / 认领 / 执行三层统一生效；
  *  4. 软件方向 → 先否决非软件领域职能（电子 / 硬件 / 机械 / 电气）与纯管理岗，
  *     再要求「软件开发语义 + 命中用户方向族谱」两个条件同时成立；
  *     技术管理岗（技术总监 / 架构师）走白名单。
@@ -210,7 +281,6 @@ export function isJobTitleAllowed(
   const careers = (targetCareers || [])
     .map((t) => String(t || '').trim())
     .filter(Boolean)
-  if (careers.length === 0) return { allowed: true }
 
   const title = String(jobTitle || '').trim()
   if (!title) return { allowed: false, reason: '岗位名称为空，无法核对求职方向' }
@@ -218,15 +288,27 @@ export function isJobTitleAllowed(
   const main = cleanMainTitle(title)
   if (!main) return { allowed: false, reason: '岗位名称为空，无法核对求职方向' }
 
+  // 1. 用户没填方向：不擅自限制职业，但采购 / 销售 / 客服这类主职能岗仍不投。
+  //    设置读取失败时 targetCareers 会是空数组，旧版这里直接放行整页，
+  //    是「方向明明填了却还乱投」最容易被忽略的一条兜底缺口。
+  if (careers.length === 0) {
+    const dominant = findDominantNonDevRole(main)
+    return dominant
+      ? { allowed: false, reason: `「${dominant}」是非开发职能岗（未读到岗位名称时同样不投）` }
+      : { allowed: true }
+  }
+
   const dirText = careers.map(cleanKey).join('')
-  const nonDevHit = main.match(NON_DEV_ROLE_RE)?.[0] || ''
   const userWantsNonDevRole = careers.some((c) => NON_DEV_ROLE_RE.test(cleanKey(c)))
 
-  // 2. 非开发职能否决：用户没写这个职能，且标题不是「XX系统开发工程师」这类开发岗
-  if (nonDevHit && !dirText.includes(cleanKey(nonDevHit)) && !STRONG_DEV_ROLE_RE.test(main)) {
+  // 2. 非开发职能否决：只看职能词是不是「主职能」。旧版用「标题里有没有开发词」
+  //    整体豁免，被「后端采购工程师」这类技术词做前缀的职能岗绕过；
+  //    现在看职能词之后还有没有开发语义，前缀里的「后端 / AI」不再能洗白职能。
+  const dominantRole = findDominantNonDevRole(main)
+  if (dominantRole && !dirText.includes(cleanKey(dominantRole))) {
     return {
       allowed: false,
-      reason: `「${nonDevHit}」不属于你填写的岗位方向（${careers.join(' / ')}）`,
+      reason: `「${dominantRole}」不属于你填写的岗位方向（${careers.join(' / ')}），标题里的技术词只是修饰`,
     }
   }
 
@@ -240,6 +322,13 @@ export function isJobTitleAllowed(
       ? { allowed: true }
       : { allowed: false, reason: `岗位「${title}」不是你填写的方向（${careers.join(' / ')}）` }
   }
+
+  // 3.5 跨技术栈硬否决：填了「php开发」就不能投「Java开发 / 前端开发」。
+  //     放在所有 return 之前，技术管理岗白名单（4.2）也绕不过去。
+  //     这道闸不依赖调用方传 targetStacks，所以后台认领历史脏任务、
+  //     页面执行层最后一道闸同样拦得住，海投 / 必达也不例外。
+  const crossStack = crossTechStackVerdict(main, careers)
+  if (crossStack) return crossStack
 
   // 4. 软件方向：职能领域 + 管理岗 + 软件开发语义三层收口
   if (hasSoftwareDirection(careers)) {

@@ -36,7 +36,9 @@ const NAV_ITEMS: NavItem[] = [
 ]
 
 export default function App() {
-  const [activeNav, setActiveNav] = useState('dashboard')
+  // 支持 ?tab=export 直达指定页（采集完成后从 popup 打开导出中心）
+  const initialTab = new URLSearchParams(window.location.search).get('tab')
+  const [activeNav, setActiveNav] = useState(initialTab || 'dashboard')
 
   const sendToBackground = async (type: string) => {
     try {

@@ -201,7 +201,10 @@ describe('Job Discovery & Auto Queue Feeder (待投队列全自主搜寻采集�
       const svc = read('src/background/campaign-service.ts')
       expect(svc).toContain('🔎 已读取岗位名称')
       expect(svc).toContain('extractSearchKeywords(startResume, undefined, startFilters)')
-      expect(svc).toContain('ensurePlatformTab(platform, primaryCareerKeyword, currentPage)')
+      // 补仓导航必须带城市参数（杭州等城市否则会被事后地点筛选全砍，补仓空转）
+      expect(svc).toContain('ensurePlatformTab(platform, primaryCareerKeyword, currentPage, {')
+      expect(svc).toContain('city: collectCity')
+      expect(svc).toContain('parseTargetCity(filters.locations)')
       expect(svc).toContain('🔍 本轮搜索词')
     })
 

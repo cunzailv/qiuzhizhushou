@@ -539,6 +539,19 @@ export default function Settings() {
             <p className="text-xs text-text-muted mt-1.5">每次点击「开始沟通」时，扫描/采集的最大岗位数量。数值越大耗时越长。</p>
           </div>
 
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div>
+              <label className="text-sm text-text-secondary cursor-pointer">半自动跑完自动翻页继续投</label>
+              <p className="text-xs text-text-muted mt-1">当前页投完自动换下一个关键词接着投（含你填的 AI 关键词），每个词都搜过仍无新沟通才停止；随时可点「停止」。</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.manualAutoPagination !== false}
+              onChange={(e) => handleSave({ manualAutoPagination: e.target.checked })}
+              className="w-4 h-4 rounded accent-primary shrink-0"
+            />
+          </div>
+
           <div>
             <label className="text-xs text-text-muted mb-1.5 block">沟通模式</label>
             <div className="flex gap-2">

@@ -494,6 +494,17 @@ export default function Settings() {
               <option value={0}>不限制</option>
             </select>
           </div>
+          <div className="flex items-center justify-between pt-1">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.manualAutoPagination !== false}
+                onChange={(e) => handleSave({ manualAutoPagination: e.target.checked })}
+                className="w-4 h-4 rounded accent-primary"
+              />
+              <span className="text-xs text-text-secondary">半自动跑完自动翻页继续投</span>
+            </label>
+          </div>
           <div>
             <label className="text-xs text-text-muted mb-1 block">沟通模式</label>
             <div className="flex gap-2">

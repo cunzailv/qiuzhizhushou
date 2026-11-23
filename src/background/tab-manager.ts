@@ -3,6 +3,7 @@
 import { getPlatformById } from '../shared/platform'
 import type { PlatformId } from '../shared/agent/quota'
 import { getSetting } from '../shared/db/settings-store'
+import { urlMatchesCity, type CityCode } from '../shared/agent/city-codes'
 import {
   DEDICATED_TABS_KEY,
   DEFAULT_FOREGROUND_MODE,
@@ -25,16 +26,30 @@ const PLATFORM_HOME_URLS: Record<PlatformId, string> = {
   maimai: 'https://maimai.cn/jobs',
 }
 
-/** 构造带有目标职业检索词与页码的精准搜索页面 URL */
-export function getPlatformSearchUrl(platform: PlatformId, query?: string, page = 1): string {
+/**
+ * 构造带有目标职业检索词、城市与页码的精准搜索页面 URL。
+ *
+ * `city` 来自用户在「设置 → 工作地点」填写的城市（经 parseTargetCity 解析）。
+ * 历史 bug：搜索只带岗位名不带城市，Boss 按 IP 返回本地岗位，随后又被地点筛选
+ * 事后全砍，补仓永远 0 产出。城市必须在搜索阶段就带进 URL，筛选才不会自相矛盾。
+ */
+export function getPlatformSearchUrl(
+  platform: PlatformId,
+  query?: string,
+  page = 1,
+  city?: CityCode | null,
+): string {
   if (!query || !query.trim()) {
     return PLATFORM_HOME_URLS[platform] || 'https://www.zhipin.com/web/geek/job-recommend'
   }
   const q = encodeURIComponent(query.trim())
   const pageParam = page > 1 ? page : 0
+  // Boss 用城市码（city=101210100）；其它平台的城市参数形态不一，先只精确处理 Boss，
+  // 其余平台回退到「不带城市」，避免猜错参数把搜索带偏（地点仍有事后筛选兜底）。
+  const bossCity = platform === 'boss' && city ? `&city=${city.code}` : ''
   switch (platform) {
     case 'boss':
-      return `https://www.zhipin.com/web/geek/job?query=${q}${pageParam ? `&page=${pageParam}` : ''}`
+      return `https://www.zhipin.com/web/geek/job?query=${q}${bossCity}${pageParam ? `&page=${pageParam}` : ''}`
     case 'liepin':
       return `https://www.liepin.com/zhaopin/?key=${q}${pageParam ? `&currentPage=${pageParam}` : ''}`
     case 'zhaopin':
@@ -232,8 +247,13 @@ export function isPlatformListPageUrl(platform: PlatformId, url?: string | null)
   }
 }
 
-/** 标签页是否已经停留在本次目标关键词/页码的搜索页（避免重复导航刷新；导出以便单测） */
-export function isOnTargetSearchUrl(url: string | undefined, query?: string, page = 1): boolean {
+/** 标签页是否已经停留在本次目标关键词/页码/城市的搜索页（避免重复导航刷新；导出以便单测） */
+export function isOnTargetSearchUrl(
+  url: string | undefined,
+  query?: string,
+  page = 1,
+  city?: CityCode | null,
+): boolean {
   if (!url) return false
   if (query && query.trim()) {
     const q = query.trim()
@@ -243,6 +263,9 @@ export function isOnTargetSearchUrl(url: string | undefined, query?: string, pag
       if (!url.includes(encodeURIComponent(q))) return false
     }
   }
+  // 城市必须匹配：否则「上一轮搜的深圳页」会被误判成「本轮杭州目标页」而不重新导航，
+  // 采集到的仍是深圳岗位，随后被杭州地点筛全砍 → 补仓空转。
+  if (!urlMatchesCity(url, city ?? null)) return false
   const matched = url.match(/[?&](?:page|currentPage|pageNum|p)=(\d+)/)
   const currentPage = matched ? parseInt(matched[1], 10) : 1
   return currentPage === Math.max(1, page)
@@ -324,12 +347,13 @@ export async function ensurePlatformTab(
 
     // 停留在首页 / 上一轮关键词 / 上一页时，导航到本次目标搜索页，否则会一直解析同一批旧卡片。
     // 静默模式下 reusable 已排除用户当前活跃页，所以这里的导航不会改掉用户正在看的内容。
-    const hasTarget = Boolean(query && query.trim()) || page > 1
+    const hasTarget = Boolean(query && query.trim()) || page > 1 || Boolean(opts.city)
     // 执行投递（requireListPage）时，即使关键词/页码都对，只要页面已经整页跳到
     // 详情页 / 公司页也必须导航回列表页，否则执行器拿不到任何岗位卡片。
     const offListPage = opts.requireListPage === true && !isPlatformListPageUrl(platform, reusable.url)
-    if ((hasTarget && !isOnTargetSearchUrl(reusable.url, query, page)) || offListPage) {
-      const targetUrl = getPlatformSearchUrl(platform, query, page)
+    // 城市不匹配也要导航：仅「翻页游标」推进但城市变化时，必须回到目标城市页重新采集。
+    if ((hasTarget && !isOnTargetSearchUrl(reusable.url, query, page, opts.city)) || offListPage) {
+      const targetUrl = getPlatformSearchUrl(platform, query, page, opts.city)
       log(MOD, 'ensurePlatformTab', `Navigating reused tab to target search url: ${targetUrl}`)
       try {
         await chrome.tabs.update(tabId, { url: targetUrl })
@@ -349,7 +373,7 @@ export async function ensurePlatformTab(
   }
 
   // 3. 没有安全的后台 Tab，新建一个**非激活**的专用标签页
-  const targetUrl = getPlatformSearchUrl(platform, query, page) || PLATFORM_HOME_URLS[platform] || adapter.homeUrl
+  const targetUrl = getPlatformSearchUrl(platform, query, page, opts.city) || PLATFORM_HOME_URLS[platform] || adapter.homeUrl
   log(MOD, 'ensurePlatformTab', `Creating ${foreground ? 'foreground' : 'background'} tab for ${platform}: ${targetUrl}`)
 
   try {

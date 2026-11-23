@@ -12,6 +12,7 @@ import { butlerRunDaily, getActiveFollowUps } from '../shared/agent/butler'
 import { campaignService, resumeSchedulerIfNeeded, cleanupDirtyJobTitles, resumeFalseCaptchaPauseIfNeeded, ensureMustAchieveAlive, ensureWatchdogAlarm, recordApplySuccessFromUrl, haltAutomationIfUserStopped } from './campaign-service'
 import { isApplySuccessUrl } from '../shared/agent/apply-success'
 import { readUserStopped, setUserStopped } from '../shared/agent/user-intent'
+import { clearManualRunSession } from '../shared/agent/manual-run-session'
 import { reviveDedicatedTabs } from './tab-manager'
 import { MUST_ACHIEVE_WATCHDOG_ALARM } from '../shared/agent/must-achieve'
 import { migrateDefaultModelName } from '../shared/db/settings-store'
@@ -341,6 +342,8 @@ async function shutdownAssistant() {
   try { await chrome.alarms.clear(MUST_ACHIEVE_WATCHDOG_ALARM) } catch { /* 预期内异常，安全忽略 */ }
   // 写死「用户已停机」意图：扩展重载 / 浏览器重启都不许重新注册看门狗。
   await setUserStopped(true)
+  // 同时清掉半自动跨页面续跑会话，避免关 bot 后打开旧列表页又被自动接管
+  void clearManualRunSession()
   await patchAssistantState({ panelState: 'closed' })
   // 全局停止：无论当前是半自动还是全自动，都释放互斥锁
   await releaseRunMode('idle')
@@ -481,7 +484,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'OPEN_OPTIONS') {
-    chrome.tabs.create({ url: chrome.runtime.getURL('src/options/index.html') })
+    const tab = String(message.payload?.tab || '')
+    const base = chrome.runtime.getURL('src/options/index.html')
+    chrome.tabs.create({ url: tab ? `${base}?tab=${encodeURIComponent(tab)}` : base })
     sendResponse({ success: true })
     return true
   }

@@ -77,6 +77,7 @@ import {
   describeCareerGate,
 } from '../shared/agent/career-gate'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import { parseTargetCity, type CityCode } from '../shared/agent/city-codes'
 import { replanIfNeeded } from '../shared/agent/planner'
 import { sendWebhookNotification } from '../shared/notification/webhook-notifier'
 import { recordOutcomeEvent } from '../shared/db/outcome-store'
@@ -387,6 +388,8 @@ interface CollectJobsResult {
   filteredByRelevance?: number
   /** 被技术栈硬约束剔除的岗位数（如 PHP 方向下的 Java / 前端） */
   filteredByStack?: number
+  /** 被「工作地点」筛选剔除的岗位数（搜索未带城市时的头号空转原因） */
+  filteredByLocation?: number
   /** 本轮生效的技术栈约束（中文标签），写进日志让用户能看到 */
   targetStackLabels?: string[]
   error?: string
@@ -1301,11 +1304,17 @@ export async function runCampaignTick(): Promise<void> {
     // 于是投了很多轮进度却不涨。URL 已一致时 ensurePlatformTab 不会重复导航。
     const taskKeyword = (task.searchKeyword || '').trim()
     const taskPage = taskKeyword ? (task.searchPage || 1) : 1
+    // 带上用户配置的目标城市：执行任务回到采集页时也必须落在同一城市，
+    // 否则城市错配 → 找不到岗位卡片。与补仓用同一个解析口径。
+    const execCity: CityCode | null = parseTargetCity(
+      await getSetting<string>('filterLocations', ''),
+    )
     await appendCampaignLog(`🌐 正在连接 ${task.platform} 平台标签页...`, 'info')
     const tab = await ensurePlatformTab(task.platform, taskKeyword || undefined, taskPage, {
       // 51job 点岗位链接会整页跳到详情页；上一个任务结束后后台 tab 可能停在那里，
       // 必须导航回列表页再下发任务，否则 0 张卡片、必然报「未找到对应岗位卡片」。
       requireListPage: true,
+      city: execCity,
     })
     if (!tab || !tab.id) {
       logWarn(MOD, 'runCampaignTick', `Cannot open or connect to tab for ${task.platform}`)
@@ -1618,7 +1627,10 @@ async function autoCollectJobsForCampaign(
     delete loginTabOpened[platform]
     usablePlatforms++
 
-    const pageKey = `${platform}:${primaryCareerKeyword}`
+    // 目标城市：搜索 URL 与页码游标都要用它。换城市后页码必须从第 1 页重来，
+    // 否则会继承深圳翻到的第 4 页，而杭州同关键词往往没有第 4 页 → 空页=「搜不到岗」。
+    const collectCity: CityCode | null = parseTargetCity(filters.locations)
+    const pageKey = `${platform}:${primaryCareerKeyword}:${collectCity?.code || 'all'}`
     const currentPage = await getSearchPageCursor(pageKey)
 
     const keywordSourceLabel = (filters.jobTitles || '').trim()
@@ -1631,7 +1643,12 @@ async function autoCollectJobsForCampaign(
     )
 
     // 传入目标搜索关键词与页码，优先打开或定位到目标职业的搜索页面
-    const tab = await ensurePlatformTab(platform, primaryCareerKeyword, currentPage)
+    // 搜索阶段就带上用户配置的目标城市：Boss 按 IP 返回本地岗位，若不指定城市，
+    // 采集到的岗位随后会被「杭州」这类地点筛选事后全砍 → 补仓永远 0 入队空转。
+    // （collectCity 已在上面 pageKey 处解析，这里直接复用）
+    const tab = await ensurePlatformTab(platform, primaryCareerKeyword, currentPage, {
+      city: collectCity,
+    })
     if (!tab || !tab.id) {
       logWarn(MOD, 'autoCollect', `Cannot open or connect tab for ${platform}`)
       await appendCampaignLog(`⚠️ 无法建立与【${pName}】页面的连接，尝试下一个平台...`, 'warn')
@@ -1748,6 +1765,7 @@ async function autoCollectJobsForCampaign(
         const byCareerGate = collectRes?.filteredByCareerGate ?? 0
         const byTime = collectRes?.filteredByTime ?? 0
         const byBlacklist = collectRes?.filteredByBlacklist ?? 0
+        const byLocation = collectRes?.filteredByLocation ?? 0
         const excludedOnPage = collectRes?.excludedOnPage ?? 0
         const pageCardTotal = collectRes?.pageCardTotal ?? 0
 
@@ -1787,11 +1805,23 @@ async function autoCollectJobsForCampaign(
         // 旧版把 maxJobs*2 的截断数当成「已投过」，日志会凭空写出「其中 5 个已投过」。
         const detail = pageCardTotal === 0
           ? '页面未解析到任何岗位卡片（搜索结果为空或页面未加载完成）'
-          : `本页 ${pageCardTotal} 张卡片，去重跳过 ${excludedOnPage} 张、采集上限截断 ${truncatedByCap} 张，实际筛选 ${collected} 张；岗位名称硬闸门拦下 ${byCareerGate} 个（职业方向合计筛掉 ${byCareer} 个）、活跃时间筛掉 ${byTime} 个、黑名单筛掉 ${byBlacklist} 个、其他条件筛掉 ${filteredOther} 个${relevanceNote}；通过全部筛选可入队 ${tasksProduced} 个，其中 ${duplicatesAtAppend} 个是历史已处理岗位被去重挡下`
+          : `本页 ${pageCardTotal} 张卡片，去重跳过 ${excludedOnPage} 张、采集上限截断 ${truncatedByCap} 张，实际筛选 ${collected} 张；岗位名称硬闸门拦下 ${byCareerGate} 个（职业方向合计筛掉 ${byCareer} 个）、活跃时间筛掉 ${byTime} 个、黑名单筛掉 ${byBlacklist} 个、工作地点筛掉 ${byLocation} 个、其他条件筛掉 ${filteredOther} 个${relevanceNote}；通过全部筛选可入队 ${tasksProduced} 个，其中 ${duplicatesAtAppend} 个是历史已处理岗位被去重挡下`
         await appendCampaignLog(
           `ℹ️ 【${pName}】本轮未新增岗位：${detail}。目标【${careerLabel} · ${freshnessLabel} · 来源：${careerSourceLabel}】${collectRes?.careerGate || describeCareerGate(targetCareers)}${relaxCareerFilter ? '（同义严格度已放宽，方向硬闸门仍生效）' : ''}`,
           'info',
         )
+
+        // 地点吃掉整页对口岗位 = 搜索城市没生效的头号症状。单独高亮提示，
+        // 让用户一眼分清「没岗位」和「岗位都因城市被砍」，不再对着笼统的 0 入队发懵。
+        if (byLocation > 0 && byLocation >= collected * 0.5 && (collectRes?.added ?? 0) === 0) {
+          const cityTip = collectCity
+            ? `本轮已在搜索里带上城市【${collectCity.name}】，若仍大量不符，请确认该平台账号的求职期望城市也是【${collectCity.name}】`
+            : '你填写的工作地点未能识别成具体城市，已按「不限城市」搜索；如确需限定城市请用「北京/上海/深圳/杭州」这类标准城市名'
+          await appendCampaignLog(
+            `📍 【${pName}】本页 ${collected} 个岗位里有 ${byLocation} 个因工作地点不符被拦（占比过半，是补仓为空的主因）。${cityTip}。若想投外地岗位，请到「设置 → 工作地点」改成目标城市或清空`,
+            'warn',
+          )
+        }
 
         // 统计“被职业方向砍到零产出”的连续轮次，用于自动放宽
         if (collected > 0 && byCareer > 0 && (collectRes?.added ?? 0) === 0) {
