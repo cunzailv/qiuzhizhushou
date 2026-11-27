@@ -1,3 +1,5 @@
 export { exportApplications, exportBlacklistCSV } from './csv-export'
 export { downloadAndMergeJobs, mergeJobs } from './merge-jobs'
+export { buildDataPackage, downloadDataPackage } from './full-dump'
+export type { DataPackage } from './full-dump'
 export type { ExportOptions } from './csv-export'

@@ -4,12 +4,12 @@ import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { Toast } from '../../components/ui/toast'
 import { getAllApplications } from '../../shared/db/application-store'
-import { exportApplications, downloadAndMergeJobs } from '../../shared/export'
+import { exportApplications, downloadAndMergeJobs, buildDataPackage, downloadDataPackage } from '../../shared/export'
 import { getScrapedJobs, aggregateSkillFrequencies, clearScrapedJobs, type ScrapedJob } from '../../shared/db/job-scrape-store'
 import type { Application } from '../../shared/types/application'
 import { APPLICATION_STATUS_LABELS } from '../../shared/types/application'
 import { formatDateShort } from '../../shared/utils/date'
-import { Download, FileSpreadsheet, FileText, Filter, Users, Database, Trash2 } from 'lucide-react'
+import { Download, FileSpreadsheet, FileText, Filter, Users, Database, Trash2, BarChart3 } from 'lucide-react'
 
 export default function Export() {
   const [applications, setApplications] = useState<Application[]>([])
@@ -91,6 +91,16 @@ export default function Export() {
     }
     exportApplications({ applications: filtered, format })
     showToast(`已导出 ${filtered.length} 条记录`, 'success')
+  }
+
+  async function handleExportDataPackage() {
+    try {
+      const pkg = await buildDataPackage()
+      downloadDataPackage(pkg)
+      showToast('全量数据包已导出，可留作备份或跨设备归档', 'success')
+    } catch {
+      showToast('导出失败，请重试', 'error')
+    }
   }
 
   async function handleExportJobCards() {
@@ -244,6 +254,22 @@ export default function Export() {
           </Button>
         </Card>
       </div>
+
+      {/* 全量数据包（JSON 完整备份） */}
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-2">
+          <BarChart3 className="w-5 h-5 text-success" />
+          <h3 className="text-lg font-medium text-text-primary">全量数据包（JSON 完整备份）</h3>
+        </div>
+        <p className="text-sm text-text-secondary mb-4">
+          导出一个包含投递记录、AI 用量、匹配分析、黑名单、审计日志、简历、经验记忆等全量数据的 JSON 文件，
+          可作为完整备份或跨设备留底。相比上面仅覆盖投递记录的 CSV/XLSX，这里包含所有数据表。
+        </p>
+        <Button className="w-full" variant="secondary" onClick={handleExportDataPackage}>
+          <Download className="w-4 h-4" />
+          导出全量数据包（JSON）
+        </Button>
+      </Card>
 
       {/* Preview Table */}
       {filtered.length > 0 && (

@@ -375,7 +375,7 @@ export default function Interview() {
                   {c.name}
                   {c.bank && <Badge variant="info">题库</Badge>}
                   {(countBySource.get(c.id) || 0) > 0 && (
-                    <span className="text-[10px] text-text-muted">·{countBySource.get(c.id)}</span>
+                    <span className="text-xs text-text-muted">·{countBySource.get(c.id)}</span>
                   )}
                 </button>
                 {c.custom && (
@@ -407,7 +407,7 @@ export default function Interview() {
             新增公司
           </Button>
         </div>
-        <p className="text-[11px] text-text-muted mt-2">
+        <p className="text-xs text-text-muted mt-2">
           自建公司没有预置问卷，可直接在下方「自由录入」粘贴题目；记录只归到当前公司。
         </p>
       </Card>
@@ -429,10 +429,10 @@ export default function Interview() {
                 </p>
                 <div className="flex gap-3 mt-2">
                   <a href={bank.formUrl} target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline">
-                    打开收集表 ↗
+                    打开收集表
                   </a>
                   <a href={bank.introUrl} target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline">
-                    公司简介 ↗
+                    公司简介
                   </a>
                 </div>
               </div>
@@ -441,20 +441,20 @@ export default function Interview() {
 
           {/* 展开 / 收起控制条 */}
           <div className="flex items-center justify-between gap-2 px-0.5">
-            <span className="text-[11px] text-text-muted">
+            <span className="text-xs text-text-muted">
               已展开 {openNos.length} / {bank.questions.length} 题
             </span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className="px-2 py-1 rounded-lg text-[11px] border border-surface-hairline text-text-secondary hover:bg-surface-dark transition-colors"
+                className="px-2 py-1 rounded-lg text-xs border border-surface-hairline text-text-secondary hover:bg-surface-dark transition-colors"
                 onClick={() => setOpenNos(bank.questions.map((q) => q.no))}
               >
                 全部展开
               </button>
               <button
                 type="button"
-                className="px-2 py-1 rounded-lg text-[11px] border border-surface-hairline text-text-secondary hover:bg-surface-dark transition-colors"
+                className="px-2 py-1 rounded-lg text-xs border border-surface-hairline text-text-secondary hover:bg-surface-dark transition-colors"
                 onClick={() => setOpenNos([])}
                 disabled={openNos.length === 0}
               >
@@ -519,7 +519,7 @@ export default function Interview() {
                         <>
                           <div className="rounded-lg bg-surface-dark border border-surface-hairline p-3">
                             <div className="flex items-center gap-1.5 mb-2">
-                              <span className="text-[11px] font-medium text-text-muted uppercase tracking-wide">
+                              <span className="text-xs font-medium text-text-muted uppercase tracking-wide">
                                 {saved?.origin === 'ai' ? 'AI 生成回答' : '参考答案 / 草稿'}
                               </span>
                               {saved?.origin === 'ai' && <Badge variant="info">AI</Badge>}
@@ -667,7 +667,7 @@ export default function Interview() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className={`px-2 py-1 rounded-lg text-[11px] border transition-colors ${
+                className={`px-2 py-1 rounded-lg text-xs border transition-colors ${
                   historyView === 'flat'
                     ? 'bg-accent/10 text-accent border-accent/40'
                     : 'border-surface-hairline text-text-muted hover:bg-surface-dark'
@@ -678,7 +678,7 @@ export default function Interview() {
               </button>
               <button
                 type="button"
-                className={`px-2 py-1 rounded-lg text-[11px] border transition-colors ${
+                className={`px-2 py-1 rounded-lg text-xs border transition-colors ${
                   historyView === 'company'
                     ? 'bg-accent/10 text-accent border-accent/40'
                     : 'border-surface-hairline text-text-muted hover:bg-surface-dark'
@@ -689,12 +689,12 @@ export default function Interview() {
               </button>
             </div>
             <div className="flex items-center gap-1">
-              <span className="text-[11px] text-text-muted mr-0.5">每页</span>
+              <span className="text-xs text-text-muted mr-0.5">每页</span>
               {[0, 5, 10, 20].map((n) => (
                 <button
                   key={n}
                   type="button"
-                  className={`px-1.5 py-0.5 rounded text-[11px] border transition-colors ${
+                  className={`px-1.5 py-0.5 rounded text-xs border transition-colors ${
                     pageSize === n
                       ? 'bg-accent/10 text-accent border-accent/40'
                       : 'border-surface-hairline text-text-muted hover:bg-surface-dark'
@@ -725,7 +725,7 @@ export default function Interview() {
                           <Badge variant={a.origin === 'ai' ? 'info' : 'default'}>
                             {a.origin === 'ai' ? 'AI' : a.origin === 'preset' ? '参考' : '手填'}
                           </Badge>
-                          <span className="text-[11px] text-text-muted">{new Date(a.updatedAt).toLocaleString('zh-CN')}</span>
+                          <span className="text-xs text-text-muted">{new Date(a.updatedAt).toLocaleString('zh-CN')}</span>
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
@@ -765,7 +765,7 @@ export default function Interview() {
               {/* 分页翻页控件 */}
               {activePage.totalPages > 1 && (
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-text-muted">
+                  <span className="text-xs text-text-muted">
                     第 {activePage.page} / {activePage.totalPages} 页 · 共 {activePage.total} {
                       historyView === 'flat' ? '条' : '家公司'
                     }
@@ -773,7 +773,7 @@ export default function Interview() {
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      className="px-2 py-1 rounded-lg text-[11px] border border-surface-hairline text-text-secondary disabled:opacity-40 hover:bg-surface-dark"
+                      className="px-2 py-1 rounded-lg text-xs border border-surface-hairline text-text-secondary disabled:opacity-40 hover:bg-surface-dark"
                       onClick={() => setPage((p) => Math.max(1, p - 1))}
                       disabled={activePage.page <= 1}
                     >
@@ -781,7 +781,7 @@ export default function Interview() {
                     </button>
                     <button
                       type="button"
-                      className="px-2 py-1 rounded-lg text-[11px] border border-surface-hairline text-text-secondary disabled:opacity-40 hover:bg-surface-dark"
+                      className="px-2 py-1 rounded-lg text-xs border border-surface-hairline text-text-secondary disabled:opacity-40 hover:bg-surface-dark"
                       onClick={() => setPage((p) => Math.min(activePage.totalPages, p + 1))}
                       disabled={activePage.page >= activePage.totalPages}
                     >
