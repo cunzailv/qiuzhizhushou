@@ -84,6 +84,7 @@ import {
   applyPushLayout,
 } from '../shared/sidebar-layout'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import { evaluateAlignmentGate, alignmentBlockReason } from '../shared/agent/alignment-gate'
 import {
   saveManualRunSession,
   readManualRunSession,
@@ -588,6 +589,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return
         }
       }
+
+      // 沟通条件硬闸门（执行层 · 任务快照）：必达 / 产能优先 / 历史回收都不绕过。
+      // 用户设置了期望薪资 / 底线却读不到画像时按默认画像执行，绝不静默放行。
+      try {
+        const execPrefs = await getCandidatePreferences()
+        const alignment = evaluateAlignmentGate({
+          job: {
+            title: task?.jobTitle || '',
+            companyName: task?.company || '',
+            salary: task?.salary || '',
+            jobDescription: '',
+            matchingText: task?.tags?.join(' ') || '',
+            tags: task?.tags || [],
+          },
+          prefs: execPrefs,
+          targetCareers: execGateCareers,
+        })
+        if (!alignment.passed) {
+          sendResponse({
+            taskId: task?.id,
+            status: 'skipped',
+            failReason: alignmentBlockReason(alignment),
+          })
+          return
+        }
+      } catch (err) {
+        // 画像读取异常时不能因为「读不到」就放行：交给 task-runner 详情页复核兜底，
+        // 那里会用默认画像再拦一道，确保命中底线的岗位不会被投出去。
+        logWarn(MOD, 'executeTask.alignmentGate', err)
+      }
+
       if (!adapter) adapter = await getActivePlatform()
       if (!defaultResume) defaultResume = await fetchFullResume()
       if (!defaultResume) {
@@ -947,6 +979,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // 忽略黑名单读取失败
       }
 
+      // 沟通条件硬闸门：候选人的底线与期望薪资是所有运行模式都不可绕过的用户意愿。
+      // 读取失败时退回默认画像（默认含「不外包 / 不单休」），绝不因为读不到就整页放行。
+      const alignmentPrefs = await getCandidatePreferences().catch(() => undefined)
+
       const stackLabel = describeTargetStacks(targetStacks)
       const careerGateActive = isCareerGateActive(targetCareers)
       const careerLabel = `${targetCareers.length > 0 ? targetCareers.join(' / ') : '全量职业'}${stackLabel ? ` · 限 ${stackLabel}` : ''}`
@@ -1051,6 +1087,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       let filteredByRelevance = 0
       let filteredByStack = 0
       let filteredByLocation = 0
+      let filteredByAlignment = 0
       let filteredOther = 0
 
       for (const job of rawJobs) {
@@ -1088,6 +1125,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           else if (evalRes.reason?.includes('工作地点')) filteredByLocation++
           else filteredOther++
           continue
+        }
+        // 沟通条件硬闸门：精投 / 海投 / 必达 / 放宽一视同仁，命中底线或期望薪资不符直接不入队。
+        // 列表页只有标题 + 标签，详情页完整 JD 的复核在执行层再做一次（task-runner）。
+        if (alignmentPrefs) {
+          const alignment = evaluateAlignmentGate({
+            job,
+            prefs: alignmentPrefs,
+            targetCareers,
+          })
+          if (!alignment.passed) {
+            filteredByAlignment++
+            continue
+          }
         }
         filteredJobs.push(job)
         if (filteredJobs.length >= maxJobs) break
@@ -1127,6 +1177,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         filteredByRelevance,
         filteredByStack,
         filteredByLocation,
+        filteredByAlignment,
         careerGate: describeCareerGate(targetCareers),
         targetStackLabels: targetStacks.map((s) => STACK_LABELS[s]),
         pageCardTotal,

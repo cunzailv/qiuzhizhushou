@@ -70,13 +70,23 @@ import { checkPlatformAuth, checkAllPlatformsAuth } from '../shared/platform/aut
 import { generateDailyButlerReport } from '../shared/agent/butler/daily-report-generator'
 import { getDailyReportConfig } from '../shared/db/butler-evolution-store'
 import { recordError } from '../shared/db/error-store'
-import { extractTargetCareers, diagnoseCareerTokens, normalizeCareerTokens } from '../shared/agent/job-filter'
+import {
+  extractTargetCareers,
+  diagnoseCareerTokens,
+  normalizeCareerTokens,
+  hasUnresolvedCareerConfig,
+} from '../shared/agent/job-filter'
 import {
   isCareerGateActive,
   isJobTitleAllowed,
   describeCareerGate,
 } from '../shared/agent/career-gate'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import {
+  evaluateAlignmentGate,
+  alignmentBlockReason,
+  ALIGNMENT_GATE_BLOCK_MARK,
+} from '../shared/agent/alignment-gate'
 import { parseTargetCity, type CityCode } from '../shared/agent/city-codes'
 import { replanIfNeeded } from '../shared/agent/planner'
 import { sendWebhookNotification } from '../shared/notification/webhook-notifier'
@@ -89,7 +99,7 @@ import {
 } from '../shared/agent/job-discovery'
 import type { ApplyFilters } from '../shared/types/filters'
 import { releaseRunMode } from '../shared/runtime-state'
-import { getSetting, setSetting } from '../shared/db/settings-store'
+import { getSetting, setSetting, getCandidatePreferences } from '../shared/db/settings-store'
 import { applyDeliveryStrategy, getDeliveryStrategy } from '../shared/agent/delivery-strategy'
 import {
   DEFAULT_REST_ENABLED,
@@ -1274,6 +1284,19 @@ export async function runCampaignTick(): Promise<void> {
     // 「产品经理 / 销售 / 客服」等不符岗位，只改采集层拦不住它们被认领投递。
     // 认领后、真正打开页面前再核一次方向，命中就标 skipped 并立刻推进下一个任务。
     const gateCareers = await readCareerGateDirections()
+    // fail-closed：用户填了岗位名称却解析不出方向（读取失败 / 词被清洗规则全丢），
+    // 旧版把空方向当「不限方向」直接放行，必达模式因此整页推荐流乱投。
+    // 现在停止认领并给出可操作的修复提示，绝不「连名字都不看」就投。
+    const claimFilters = await loadSharedApplyFilters().catch(() => null)
+    if (hasUnresolvedCareerConfig(claimFilters?.jobTitles, gateCareers)) {
+      await pauseAgentCampaign('no_source')
+      await appendCampaignLog(
+        `⛔ 已停止投递：你在「岗位名称」填了【${claimFilters?.jobTitles?.trim()}】，但系统没能解析出可用方向（可能被清洗规则当成公司名/长句剔除）。为避免「不看岗位名称乱投」，AIbot 已暂停。请到「设置 → 岗位名称」改成短职位词，例如「php开发, 后端开发, AI 全栈开发」`,
+        'error',
+      )
+      sendNotification('⛔ 岗位名称解析失败，已停止投递', '请把岗位名称改成短职位词后重启 AIbot', 2)
+      return
+    }
     if (isCareerGateActive(gateCareers)) {
       const verdict = isJobTitleAllowed(task.jobTitle, gateCareers)
       if (!verdict.allowed) {
@@ -1289,6 +1312,40 @@ export async function runCampaignTick(): Promise<void> {
         scheduleNextTick(1000)
         return
       }
+    }
+
+    // 4.2 沟通条件硬闸门（认领层兜底）：用户设置的底线 / 期望薪资属于真实意愿，
+    // 必达 / 产能优先 / 历史回收都不能越过。命中即永久剔除，不参与 skipped 回收。
+    // 这里用任务快照（标题 / 公司 / 薪资 / 标签）先拦一道；详情页真实 JD 的复核在页面执行层。
+    try {
+      const alignmentPrefs = await getCandidatePreferences()
+      const alignment = evaluateAlignmentGate({
+        job: {
+          title: task.jobTitle,
+          companyName: task.company,
+          salary: task.salary || '',
+          jobDescription: '',
+          matchingText: task.tags?.join(' ') || '',
+          tags: task.tags || [],
+        },
+        prefs: alignmentPrefs,
+        targetCareers: gateCareers,
+      })
+      if (!alignment.passed) {
+        await updateTaskResult(task.id, {
+          status: 'skipped',
+          failReason: alignmentBlockReason(alignment),
+        })
+        await appendCampaignLog(
+          `🚫 沟通条件拦截：[${task.platform}] ${task.jobTitle} @ ${task.company}（${alignment.reasons.join('；')}）。该任务已永久剔除，必达模式也不会重投`,
+          'warn',
+        )
+        scheduleNextTick(1000)
+        return
+      }
+    } catch (err) {
+      // 画像读取失败时不能静默放行整条流水线：记录日志，仍由页面执行层用默认画像再拦一次
+      logWarn(MOD, 'runCampaignTick.alignmentGate', err)
     }
 
     log(MOD, 'runCampaignTick', `Claimed task: [${task.platform}] ${task.jobTitle} @ ${task.company}`)
@@ -2051,6 +2108,12 @@ async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskRes
       // content 执行层拦下的不符岗位：明确写「永久剔除」，不写成「匹配分低」
       await appendCampaignLog(
         `🚫 执行层已拦截不符岗位：[${task.platform}] ${task.jobTitle} — ${result.failReason}（任务永久剔除，不会再次入队）`,
+        'warn',
+      )
+    } else if (result.failReason?.includes(ALIGNMENT_GATE_BLOCK_MARK)) {
+      // 沟通条件（底线 / 期望薪资）命中：与岗位名称同级，永久剔除、不回收
+      await appendCampaignLog(
+        `🚫 执行层沟通条件拦截：[${task.platform}] ${task.jobTitle} — ${result.failReason}（任务永久剔除，必达模式也不会重投）`,
         'warn',
       )
     } else if (result.failReason?.includes('列表页未就绪')) {

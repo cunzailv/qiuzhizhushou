@@ -21,11 +21,20 @@ export const MUST_ACHIEVE_MIN_HEADROOM = 10
 export const MUST_ACHIEVE_MAX_JOBS = 50
 
 /**
- * 必达模式下本地匹配分只用于排序，**不再当否决闸门**（0 分也照投）。
- * 采集层的方向 / 技术栈 / 黑名单硬约束仍然生效，所以这不是「乱投」，
- * 只是不再让「本地规则分量纲偏低」这一可控参数挡住目标。
+ * 必达模式的匹配分**不再归零**：用户明确要求「必达起码要有简历对齐门槛」。
+ *
+ * 旧版把门槛降到 0（0 分也照投）+ 产能优先再压到 20，等于简历与岗位能力对齐
+ * 这一维度完全失效 —— 这正是「必达乱投」的另一半根因。
+ * 现在必达只接管可控参数（配额 / 活跃时间 / 页码 / 频次 / 休息），
+ * 匹配分门槛与用户意愿级硬闸门（方向 / 底线 / 薪资）一样保住，不随模式下调。
+ *
+ * 保底 40 分（用户拍板）：
+ *  - 开 AI 语义精评时按用户设置（默认 60）执行，量纲是 AI 分；
+ *  - 本地规则评分量纲偏低（常见 20-45），40 分保底既挡住明显不对口的岗位，
+ *    又不至于让必达在本地评分下永远投不出去。
+ * 用户设置里填了更高的分数时，以用户设置为准。
  */
-export const MUST_ACHIEVE_MATCH_THRESHOLD = 0
+export const MUST_ACHIEVE_MATCH_THRESHOLD = 40
 
 export interface MustAchieveQuotaState {
   quota: number
@@ -166,12 +175,18 @@ export function relaxFiltersForMustAchieve<T extends ApplyFilters>(
   return { filters: next, relaxed }
 }
 
-/** 必达模式下匹配分不再否决；常规 / 产能优先仍走各自门槛 */
+/**
+ * 必达模式的匹配分门槛保底 60（用户设定更高则以用户为准），不再归零。
+ * 常规 / 产能优先仍走各自门槛；必达是独立分支，不受产能优先的 20 分压低影响。
+ */
 export function resolveMustAchieveMatchThreshold(
   baseThreshold: number,
   mustAchieve: boolean,
 ): number {
-  return mustAchieve ? MUST_ACHIEVE_MATCH_THRESHOLD : Math.max(0, baseThreshold)
+  if (mustAchieve) {
+    return Math.max(MUST_ACHIEVE_MATCH_THRESHOLD, Number.isFinite(baseThreshold) ? baseThreshold : 0)
+  }
+  return Math.max(0, baseThreshold)
 }
 
 /**

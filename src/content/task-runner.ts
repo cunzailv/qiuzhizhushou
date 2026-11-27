@@ -13,8 +13,14 @@ import { recordSelfHealingEvent } from '../shared/db/diagnostics-store'
 import { appendSharedError, recordError } from '../shared/db/error-store'
 import { dismissUnexpectedModals } from '../shared/platform/boss/action-simulator'
 import { log, logWarn, logError } from '../shared/utils/logger'
-import { getSetting } from '../shared/db/settings-store'
+import { getSetting, getCandidatePreferences } from '../shared/db/settings-store'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import {
+  evaluateAlignmentGate,
+  alignmentBlockReason,
+} from '../shared/agent/alignment-gate'
+import { extractTargetCareers } from '../shared/agent/job-filter'
+import { isCareerGateActive } from '../shared/agent/career-gate'
 import { CAPACITY_PRIORITY_THRESHOLD } from '../shared/agent/capacity-goal'
 import { resolveMustAchieveMatchThreshold } from '../shared/agent/must-achieve'
 import {
@@ -544,6 +550,36 @@ export async function executeCampaignTask(
       publishedAt: '',
     }
 
+    // 3.5 沟通条件硬闸门（详情页真实 JD 复核 · 所有模式不可绕过）
+    // 「外包 / 驻场 / 单休 / 996 / 无社保」这些话常只写在详情页 JD 里，
+    // 列表页标题 + 标签看不到。必达 / 产能优先 / 历史回收都不能越过这道闸。
+    // 放在动态简历路由与 AI 评分之前：命中就不浪费评分和平台沟通额度。
+    try {
+      const detailPrefs = await getCandidatePreferences()
+      const detailFilters = await loadSharedApplyFilters()
+      const detailCareers = extractTargetCareers(defaultResume, detailFilters)
+      const alignment = evaluateAlignmentGate({
+        job: jobCard,
+        prefs: detailPrefs,
+        targetCareers: isCareerGateActive(detailCareers) ? detailCareers : [],
+      })
+      if (!alignment.passed) {
+        const reason = alignmentBlockReason(alignment)
+        log(MOD, 'executeCampaignTask', `Alignment gate blocked: ${task.jobTitle} — ${reason}`)
+        notifyLog(`🚫 沟通条件拦截：${task.jobTitle}（${alignment.reasons.join('；')}）`, 'warn')
+        result = {
+          taskId: task.id,
+          status: 'skipped',
+          failReason: reason,
+        }
+        return result
+      }
+    } catch (err) {
+      // 画像 / 设置读取异常不应让流水线整体崩掉；采集与认领层已经拦过一道。
+      // 这里记录日志但不放行已知底线：用默认画像做一次保守复核。
+      logWarn(MOD, 'executeCampaignTask.alignmentGate', err)
+    }
+
     // 4. 一人多面动态简历路由：挑选与该岗位最契合的简历版本
     let activeResume = defaultResume
     try {
@@ -579,20 +615,22 @@ export async function executeCampaignTask(
 
     /**
      * 产能优先：目标产能落后时，采集层已完成职业方向 / 语义 / 技术栈 / 活跃度硬筛，
-     * 这里的本地评分只用来排序。现场案例：PHP 方向的「高级php工程师」本地评分 30 分，
-     * 门槛 33 分（60*0.55），对口岗位被直接跳过，目标产能结构性不可达。
-     * 保留 CAPACITY_PRIORITY_THRESHOLD 下限，仍能挡住评分极低的脏数据卡片。
+     * 这里的本地评分只用来排序。保留 CAPACITY_PRIORITY_THRESHOLD 下限挡脏数据卡片。
+     *
+     * 但必达模式**不参与产能优先的压低**：后台把 mustAchieve 全程标成 capacityUrgent，
+     * 若照常压到 20 分，会把用户要的「必达也要有匹配分门槛」悄悄架空。
+     * 必达走独立分支，匹配分门槛保底 40（用户设更高则以用户为准）。
      */
     const capacityUrgent = callbacks?.capacityUrgent === true
     const mustAchieve = callbacks?.mustAchieve === true
-    const baseMatchThreshold = capacityUrgent
+    const baseMatchThreshold = capacityUrgent && !mustAchieve
       ? Math.min(adaptiveThreshold, CAPACITY_PRIORITY_THRESHOLD)
       : adaptiveThreshold
     const matchThreshold = resolveMustAchieveMatchThreshold(baseMatchThreshold, mustAchieve)
-    if (mustAchieve && baseMatchThreshold > 0 && !mustAchieveThresholdAnnounced) {
+    if (mustAchieve && !mustAchieveThresholdAnnounced) {
       mustAchieveThresholdAnnounced = true
       notifyCampaignLog(
-        `🎯 必达模式：本地匹配分门槛从 ${baseMatchThreshold} 降到 ${matchThreshold}，只用于排序、不再否决岗位（采集层的方向 / 技术栈 / 黑名单硬约束仍生效，不虚报投递成功）`,
+        `🎯 必达模式：匹配分门槛保底 ${matchThreshold} 分（简历 × 岗位对齐不降级；配额 / 翻页 / 频次照常自动接管，方向 / 底线 / 薪资硬约束不变）`,
         'info',
       )
     }

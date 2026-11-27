@@ -180,9 +180,15 @@ describe('必达模式 · 工作时段 / 采集 / 门槛 / 关键词锁', () => 
     expect(result.relaxed).toEqual([])
   })
 
-  it('必达模式匹配分门槛降到 0（只排序不否决），常规模式保持原门槛', () => {
-    expect(MUST_ACHIEVE_MATCH_THRESHOLD).toBe(0)
-    expect(resolveMustAchieveMatchThreshold(20, true)).toBe(0)
+  it('必达模式匹配分保底 40（简历对齐不降级），用户设更高则以用户为准', () => {
+    expect(MUST_ACHIEVE_MATCH_THRESHOLD).toBe(40)
+    // 低于保底：抬到 40
+    expect(resolveMustAchieveMatchThreshold(20, true)).toBe(40)
+    expect(resolveMustAchieveMatchThreshold(0, true)).toBe(40)
+    // 用户设更高：尊重用户设置
+    expect(resolveMustAchieveMatchThreshold(60, true)).toBe(60)
+    expect(resolveMustAchieveMatchThreshold(75, true)).toBe(75)
+    // 常规模式保持原门槛
     expect(resolveMustAchieveMatchThreshold(20, false)).toBe(20)
     expect(resolveMustAchieveMatchThreshold(-5, false)).toBe(0)
   })

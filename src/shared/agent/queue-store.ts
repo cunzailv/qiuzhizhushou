@@ -3,6 +3,8 @@
 
 import type { PlatformId, TimeWindow, IntervalConfig } from './quota'
 import type { CapacityGoal } from './capacity-goal'
+import { ALIGNMENT_GATE_BLOCK_MARK } from './alignment-gate'
+export { ALIGNMENT_GATE_BLOCK_MARK } from './alignment-gate'
 import {
   DEFAULT_PLATFORM_CONFIGS,
   getSavedTimeWindows,
@@ -18,6 +20,7 @@ import {
  * content 执行层与 background 认领层必须用同一个前缀写 failReason。
  */
 export const CAREER_GATE_BLOCK_MARK = '岗位名称硬闸门'
+
 
 const QUOTA_PLATFORM_NAMES: Record<PlatformId, string> = {
   boss: 'Boss直聘',
@@ -486,9 +489,12 @@ export function isRecyclableTask(
   maxRecycles: number = MAX_TASK_RECYCLES,
 ): boolean {
   if (task.status !== 'skipped') return false
-  // 被岗位名称硬闸门拦下的不符岗位是**永久剔除**，不能过冷却期又回收成 pending，
-  // 否则每个 tick 都会「认领 → 跳过 → 回收 → 再认领」死循环，还会一直刷日志。
-  if ((task.failReason || '').includes(CAREER_GATE_BLOCK_MARK)) return false
+  // 被岗位名称硬闸门 / 沟通条件硬闸门拦下的不符岗位是**永久剔除**，
+  // 不能过冷却期又回收成 pending，否则每个 tick 都会「认领 → 跳过 → 回收 → 再认领」死循环。
+  // 必达模式只放宽可控参数（配额 / 活跃时间 / 匹配分排序），用户意愿一级的拦截不回收。
+  const failReason = task.failReason || ''
+  if (failReason.includes(CAREER_GATE_BLOCK_MARK)) return false
+  if (failReason.includes(ALIGNMENT_GATE_BLOCK_MARK)) return false
   if ((Number(task.attempts) || 0) >= maxRecycles) return false
   const createdAt = Number(task.createdAt) || 0
   return now - createdAt >= cooldownMs

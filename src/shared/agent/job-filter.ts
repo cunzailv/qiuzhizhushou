@@ -82,6 +82,25 @@ export function normalizeCareerTokens(raw: string): string[] {
 }
 
 /**
+ * fail-closed 判定：用户在「岗位名称」里明确填了内容，但解析出的方向清单为空。
+ *
+ * 旧链路在这里静默放行（isCareerGateActive([]) === false ⇒ 闸门关闭），
+ * 必达模式随即把整页推荐流岗位投出去，用户看到的就是「连招聘名字都不看」。
+ * 配置读取失败 / 清洗规则把所有词都剔除时，必须停下并提示用户修正配置，
+ * 不能把「读不到方向」当成「用户不限方向」。
+ */
+export function hasUnresolvedCareerConfig(
+  rawJobTitles: string | null | undefined,
+  targetCareers: string[],
+): boolean {
+  const raw = String(rawJobTitles || '').trim()
+  if (!raw) return false
+  // 只含分隔符也算没填
+  if (!/[^\s,，、;；\n|/\\:：]/.test(raw)) return false
+  return !isCareerGateActive(targetCareers)
+}
+
+/**
  * 诊断一段方向文本：返回清洗后保留的词与被剔除的词。
  * 用于在日志里明确告知“哪个公司名/长句被丢掉了”，避免用户困惑词从哪来。
  */
