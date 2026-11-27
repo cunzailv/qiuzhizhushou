@@ -16,10 +16,11 @@ import { formatDate } from '../../shared/utils/date'
 import { saveMatchAnalysis, getAllMatchAnalyses, deleteMatchAnalysis } from '../../shared/db/match-analysis-store'
 import type { MatchAnalysisRecord } from '../../shared/db'
 import { CandidatePreferencesCard } from '../components/CandidatePreferencesCard'
+import { auditResume, fixResume, type AuditReport } from '../../shared/agent/resume-agent'
 import {
   Upload, FileText, Star, Trash2, Eye, CheckCircle, AlertCircle,
   Code, Search, XCircle, Bot, ChevronDown, Clock, TrendingUp,
-  Pencil, Save, Plus, X,
+  Pencil, Save, Plus, X, Sparkles, Wrench,
 } from 'lucide-react'
 
 export default function Resumes() {
@@ -33,6 +34,7 @@ export default function Resumes() {
   const [editing, setEditing] = useState(false)
   const [editForm, setEditForm] = useState<Resume['structuredData'] | null>(null)
   const [newSkill, setNewSkill] = useState('')
+  const [auditReport, setAuditReport] = useState<AuditReport | null>(null)
 
   // ------ 岗位匹配分析 state ------
   const [jdText, setJdText] = useState('')
@@ -289,6 +291,34 @@ export default function Resumes() {
     setEditing(false)
     setEditForm(null)
     setNewSkill('')
+    setAuditReport(null)
+  }
+
+  // 简历智能体：体检结构化数据，标出错位字段
+  function runAudit() {
+    if (!editForm) return
+    const report = auditResume(editForm)
+    setAuditReport(report)
+    showToast(
+      report.issues.length === 0
+        ? '智能体检通过，未发现错位数据'
+        : `体检完成：发现 ${report.issues.length} 处问题（${report.issues.filter((i) => i.fixable).length} 处可一键修复）`,
+      report.issues.length === 0 ? 'success' : 'warning',
+    )
+  }
+
+  // 一键修复可确定性纠正的项
+  function applyAutoFix() {
+    if (!editForm) return
+    const report = auditReport || auditResume(editForm)
+    const result = fixResume(editForm, report)
+    if (result.fixed.length === 0) {
+      showToast('没有可自动修复的项，其余问题请手动核对', 'info')
+      return
+    }
+    setEditForm(result.data)
+    setAuditReport(auditResume(result.data))
+    showToast(`已自动修复 ${result.fixed.length} 处错位，请检查后保存`, 'success')
   }
 
   function updateEditField<K extends keyof Resume['structuredData']>(key: K, value: Resume['structuredData'][K]) {
@@ -347,6 +377,7 @@ export default function Resumes() {
       setEditing(false)
       setEditForm(null)
       setNewSkill('')
+      setAuditReport(null)
       showToast('简历已更新，岗位评分将使用新数据', 'success')
     } catch (err) {
       logError(MOD, 'saveEdit', err)
@@ -775,6 +806,10 @@ export default function Resumes() {
                 </Button>
               ) : (
                 <div className="flex gap-2">
+                  <Button size="sm" variant="secondary" onClick={runAudit}>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    智能体检
+                  </Button>
                   <Button size="sm" variant="secondary" onClick={cancelEdit}>
                     <X className="w-3.5 h-3.5" />
                     取消
@@ -790,6 +825,47 @@ export default function Resumes() {
             {editing && editForm ? (
               /* ===== 编辑模式 ===== */
               <div className="space-y-4">
+                {/* 简历智能体 · 体检报告 */}
+                {auditReport && (
+                  <div className="rounded-xl border border-surface-hairline bg-surface-dark p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-accent" />
+                        <span className="text-sm font-medium text-text-primary">智能体检</span>
+                        <Badge variant={auditReport.issues.length === 0 ? 'success' : 'danger'}>
+                          {auditReport.score} 分
+                        </Badge>
+                      </div>
+                      {auditReport.issues.some((i) => i.fixable) && (
+                        <Button size="sm" variant="secondary" onClick={applyAutoFix}>
+                          <Wrench className="w-3.5 h-3.5" />
+                          一键修复可修正项
+                        </Button>
+                      )}
+                    </div>
+                    {auditReport.issues.length === 0 ? (
+                      <p className="text-xs text-text-muted">未发现错位数据，简历结构良好。</p>
+                    ) : (
+                      <ul className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {auditReport.issues.map((issue) => (
+                          <li key={issue.id} className="text-xs leading-relaxed">
+                            <span className={issue.severity === 'error' ? 'text-red-400' : issue.severity === 'warning' ? 'text-warning' : 'text-text-muted'}>
+                              [{issue.field}]
+                            </span>{' '}
+                            <span className="text-text-secondary">{issue.message}</span>
+                            {issue.current && (
+                              <span className="text-text-muted"> 当前：{issue.current}</span>
+                            )}
+                            {issue.suggested && (
+                              <span className="text-text-primary"> → 建议：{issue.suggested}</span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
                 {/* 基本信息 */}
                 <div>
                   <p className="text-xs font-medium text-text-secondary mb-2">基本信息</p>

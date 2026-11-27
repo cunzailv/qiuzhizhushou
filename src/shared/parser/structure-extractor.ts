@@ -175,12 +175,34 @@ function extractCity(text: string): string {
   return ''
 }
 
+/**
+ * 技能词边界匹配：避免子串误伤。
+ * 旧版用 `text.includes(keyword)`，导致：
+ *   - Django → 误抽 Go（"Djan-go"）
+ *   - Nginx  → 误抽 Gin（"N-gin-x"）
+ *   - JavaScript → 误抽 Java（"Java-script"）
+ *   - PostgreSQL → 误抽 SQL（"Postgre-sql"）
+ * 这些错位技能会一路污染匹配评分、搜索词和画像。
+ *
+ * 规则：英文/数字技能要求两侧不是字母数字；中文技能（项目管理等）沿用的字面包含。
+ */
+function containsWholeWord(text: string, keyword: string): boolean {
+  const lower = text.toLowerCase()
+  const kw = keyword.toLowerCase()
+  if (/[\u4e00-\u9fa5]/.test(kw)) return lower.includes(kw)
+  // .NET / C++ / C# / Node.js 等特殊符号：转义后按边界匹配
+  const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const boundary = /^[a-z0-9]/.test(kw) ? '(?![a-z0-9#+])' : ''
+  const leading = /[a-z0-9]$/.test(kw) ? '(?<![a-z0-9+#])' : ''
+  const re = new RegExp(`${leading}${escaped}${boundary}`, 'i')
+  return re.test(text)
+}
+
 function extractSkills(text: string): string[] {
   const skills = new Set<string>()
-  const lowerText = text.toLowerCase()
 
   for (const keyword of SKILL_KEYWORDS) {
-    if (lowerText.includes(keyword.toLowerCase())) {
+    if (containsWholeWord(text, keyword)) {
       skills.add(keyword)
     }
   }
@@ -199,42 +221,106 @@ function extractEducation(text: string): Resume['structuredData']['education'] {
   for (const pattern of schoolPatterns) {
     let match: RegExpExecArray | null
     while ((match = pattern.exec(text)) !== null) {
-      const school = match[1].trim()
-      if (school && !foundSchools.has(school)) {
+      // 去掉日期 / 编号前缀，避免 school = "2016-2020 XX大学"
+      const school = match[1]
+        .trim()
+        .replace(/^[\s\d]{0,4}[.\-/年]\s*\d{0,2}\s*[.\-/月]?\s*(?:-|至|—|~|到)\s*(?:\d{2,4}[.\-/年]?\d{0,2}\s*[.\-/月]?\s*)?/, '')
+        .replace(/^[\d\s.\-/年至—~到]+/, '')
+        .trim()
+      if (school && school.length >= 2 && !foundSchools.has(school)) {
         foundSchools.add(school)
-        education.push({
-          school,
-          degree: '',
-          major: '',
-          startDate: '',
-          endDate: '',
-        })
+        education.push({ school, degree: '', major: '', startDate: '', endDate: '' })
       }
     }
   }
 
-  // Extract degree for every education entry (A1: 多段教育不再只填第一条)
-  const degreePattern = /(?:本科|硕士|博士|大专|学士|Bachelor|Master|PhD|MBA)/
-  const degreeMatch = text.match(degreePattern)
-  if (degreeMatch && education.length > 0) {
-    const degree = degreeMatch[0]
-    for (const entry of education) {
-      if (entry.degree) continue
-      if (degree === '本科' || degree === 'Bachelor') entry.degree = '本科'
-      else if (degree === '硕士' || degree === 'Master' || degree === 'MBA') entry.degree = '硕士'
-      else if (degree === '博士' || degree === 'PhD') entry.degree = '博士'
-      else entry.degree = degree
+  // 每段教育从「自己那一行」取学历 / 专业 / 日期，避免全局第一个学历套到所有段
+  const degreePattern = /(本科|硕士|博士|大专|学士|Bachelor|Master|PhD|MBA)/i
+  const majorPattern = /(?:专业|major)[\s：:]*([^\n,，]{2,20})/i
+  for (const entry of education) {
+    // 在原文中定位该学校所在行
+    const line = text.split('\n').find((l) => l.includes(entry.school)) || ''
+    const source = line || text
+    const dm = source.match(degreePattern)
+    if (dm) {
+      const d = dm[1]
+      if (/本科|Bachelor|学士/i.test(d)) entry.degree = '本科'
+      else if (/硕士|Master|MBA/i.test(d)) entry.degree = '硕士'
+      else if (/博士|PhD/i.test(d)) entry.degree = '博士'
+      else if (/大专/i.test(d)) entry.degree = '大专'
+      else entry.degree = d
+    }
+    const mm = source.match(majorPattern)
+    if (mm?.[1]) {
+      entry.major = mm[1].trim()
+    } else if (source !== text) {
+      // 无「专业：」标签的常见格式：「XX大学 计算机科学与技术 本科」——
+      // 取学校名之后、学历词之前的中文词作为专业
+      const afterSchool = source.split(entry.school)[1] || ''
+      const candidate = afterSchool
+        .replace(degreePattern, ' ')
+        .match(/[\u4e00-\u9fa5]{2,12}/)?.[0]
+      if (candidate && !/(大学|学院|本科|硕士|博士|大专)/.test(candidate)) {
+        entry.major = candidate
+      }
+    }
+    const range = parseDateRange(line) || parseDateRange(text.slice(text.indexOf(entry.school) - 30, text.indexOf(entry.school) + entry.school.length + 10))
+    if (range) {
+      entry.startDate = range.startDate
+      entry.endDate = range.endDate
     }
   }
 
-  // Extract major
-  const majorPattern = /(?:专业|major)[\s：:]*([^\n,，]{2,20})/i
-  const majorMatch = text.match(majorPattern)
-  if (majorMatch && education.length > 0) {
-    education[0].major = majorMatch[1].trim()
-  }
-
   return education
+}
+
+/**
+ * 从一段工作经历文本中提取**职位名**，不是职责描述。
+ *
+ * 用户反馈「核心模块开发」被当成搜索词 —— 旧版用
+ * `/[^\n]{2,20}(工程师|开发|...)/` 在整段文字里找，
+ * 遇到「某某科技\n负责核心模块开发，参与了订单系统的设计与开发」这种
+ * 没写独立职位行的简历，就把整句职责当成 position，
+ * 再经 extractTargetCareers → 搜索词，搜出一堆不对口的岗位。
+ *
+ * 新规则（宁缺毋滥）：
+ *  1. 只认「独立成行、整行就是职位名」的行；
+ *  2. 排除含职责动词（负责 / 参与 / 主导 / 完成…）的行；
+ *  3. 排除以业务词（核心 / 模块 / 订单 / 系统…）开头的伪职位；
+ *  4. 找不到就返回空，让搜索词提取回退到技能 / 简历名等可信来源。
+ */
+const POSITION_ROLE_SUFFIX = '(?:工程师|经理|设计师|架构师|主管|总监|开发|研发|Engineer|Manager|Designer|Developer|Architect)'
+const POSITION_PREFIX = '(?:高级|资深|实习|初级|Senior|Junior|Lead|Staff|Principal)'
+/** 整行就是一个职位名（允许级前缀 + 技术栈词 + 职位后缀） */
+const STANDALONE_POSITION_RE = new RegExp(
+  `^\\s*${POSITION_PREFIX}?\\s*[\\u4e00-\\u9fa5A-Za-z0-9+#./]{1,16}\\s*${POSITION_ROLE_SUFFIX}\\s*$`,
+  'i',
+)
+/** 职责动词 / 业务修饰词：命中即说明这不是职位名而是职责描述 */
+const DUTY_PHRASE_RE = /(负责|参与|主导|承担|完成|协助|推动|优化|设计|开发过|熟悉|精通|核心|模块|订单|库存|报表|系统|平台|网站)/i
+
+function extractPositionFromWorkItem(item: string): string {
+  const lines = item.split('\n').map((l) => l.trim()).filter(Boolean)
+  for (const line of lines) {
+    // 独立职位行：整行匹配职位名，且不含职责动词 / 业务修饰词
+    if (STANDALONE_POSITION_RE.test(line) && !DUTY_PHRASE_RE.test(line)) {
+      return line
+    }
+  }
+  // 公司名与职位写在同一行的情况（「2020.06 - 2023.05 深圳某科技公司 后端工程师」）：
+  // 用「公司后缀」之后的内容作为候选，非贪婪匹配避免把职位名一起吃掉。
+  const firstLine = lines[0] || ''
+  // 找公司名后缀的结束位置：可能有「科技」+「公司」连写，取靠后的那个
+  const suffixes = Array.from(firstLine.matchAll(/(?:有限公司|公司|科技|集团|有限|Tech|Inc|Corp|Ltd)/gi))
+  if (suffixes.length > 0) {
+    const last = suffixes[suffixes.length - 1]
+    const after = last.index + last[0].length
+    const inline = firstLine.slice(after).trim()
+    if (inline && STANDALONE_POSITION_RE.test(inline) && !DUTY_PHRASE_RE.test(inline)) {
+      return inline
+    }
+  }
+  return ''
 }
 
 function extractWorkExperience(text: string): Resume['structuredData']['workExperience'] {
@@ -259,15 +345,14 @@ function extractWorkExperience(text: string): Resume['structuredData']['workExpe
         if (item.trim().length < 10) continue
         const companyPattern = /([^\n]{2,40}(?:公司|科技|集团|有限|Tech|Inc|Corp|Ltd))/
         const companyMatch = item.match(companyPattern)
-        const positionPattern = /((?:高级|资深|实习|Senior|Junior|Lead|Staff)?[^\n]{2,20}(?:工程师|经理|设计师|开发|Engineer|Manager|Designer|Developer))/
-        const positionMatch = item.match(positionPattern)
+        const positionMatch = extractPositionFromWorkItem(item)
 
         if (companyMatch || positionMatch) {
           // A1: 解析起止日期
           const range = parseDateRange(item)
           experience.push({
             company: companyMatch?.[1]?.trim() || '',
-            position: positionMatch?.[1]?.trim() || '',
+            position: positionMatch.trim(),
             startDate: range?.startDate || '',
             endDate: range?.endDate || '',
             description: item.trim().substring(0, 500),

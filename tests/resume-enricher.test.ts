@@ -130,6 +130,69 @@ describe('extractSkillLevels', () => {
   })
 })
 
+describe('职位名划分：职责描述不能当成 position（搜索词污染回归）', () => {
+  it('没有独立职位行时，「负责核心模块开发」整句不得被当成职位名', () => {
+    const text = `
+姓名：李四
+
+工作经历
+某某科技有限公司
+负责核心模块开发，参与了订单系统的设计与开发
+
+教育经历
+本科
+`
+    const data = extractStructuredData(text)
+    const position = data.workExperience[0]?.position || ''
+    expect(position).toBe('')
+    expect(position).not.toContain('核心模块')
+  })
+
+  it('有独立职位行时正确提取职位名，不误取下面职责句', () => {
+    const text = `
+工作经历
+2024.05-2025.03 深圳竖云科技有限公司
+PHP后端开发工程师
+负责订单核心模块开发，报表优化从5分钟到十几秒
+
+教育经历
+本科
+`
+    const data = extractStructuredData(text)
+    expect(data.workExperience[0]?.position).toBe('PHP后端开发工程师')
+    expect(data.workExperience[0]?.position).not.toContain('核心模块')
+  })
+
+  it('公司与职位写在同一行（含日期）时仍能提取', () => {
+    const text = `
+工作经历
+2020.06 - 2023.05 深圳某科技公司 后端工程师
+负责订单系统微服务开发
+
+教育经历
+本科
+`
+    const data = extractStructuredData(text)
+    expect(data.workExperience[0]?.position).toBe('后端工程师')
+  })
+
+  it('从这类简历解析出的搜索关键词不含「核心模块开发」', async () => {
+    const { extractSearchKeywords } = await import('../src/shared/agent/job-discovery')
+    const text = `
+姓名：李四
+
+工作经历
+某某科技有限公司
+负责核心模块开发，参与了订单系统的设计与开发
+`
+    const data = extractStructuredData(text)
+    const resume = { structuredData: data } as Resume
+    const keywords = extractSearchKeywords(resume)
+    expect(keywords).not.toContain('核心模块开发')
+    expect(keywords.some((k) => k.includes('核心模块'))).toBe(false)
+  })
+})
+
 describe('extractStructuredData (A1 integration)', () => {
   it('computes yearsOfExperience and projects from real text', () => {
     const text = `
