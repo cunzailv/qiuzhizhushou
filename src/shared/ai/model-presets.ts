@@ -9,6 +9,8 @@ export interface ModelPreset {
   free: boolean          // 是否有免费额度
   docsUrl: string        // 获取 API Key 的地址
   isCustom?: boolean     // 是否为用户自定义模型
+  /** 同供应商备用模型；跨供应商不可用，避免拿 A 家 key 调 B 家 */
+  fallbackModels?: string[]
 }
 
 // chrome.storage.local 中存储自定义模型的 key
@@ -47,12 +49,22 @@ export function generateCustomModelId(): string {
 
 export const BUILTIN_MODELS: ModelPreset[] = [
   {
+    id: 'siliconflow',
+    name: '硅基流动 Qwen2.5-7B',
+    provider: '硅基流动',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    modelName: 'Qwen/Qwen2.5-7B-Instruct',
+    description: '默认模型 · 永久免费 · 注册认证领 16 元额度，零成本用 AI',
+    free: true,
+    docsUrl: 'https://cloud.siliconflow.cn/i/62b1xJEA',
+  },
+  {
     id: 'deepseek',
     name: 'DeepSeek V4.1 Flash',
     provider: '深度求索',
     baseUrl: 'https://api.deepseek.com/v1',
     modelName: 'deepseek-flash',
-    description: '最新旗舰·原生支持图片理解（扫描件/截图），更快更便宜，AIbot 全流程默认推荐',
+    description: '旗舰模型·原生支持图片理解（扫描件/截图），更快更便宜，适合有 Albot 图片理解需求的场景',
     free: true,
     docsUrl: 'https://platform.deepseek.com/api_keys',
   },
@@ -113,5 +125,5 @@ export function getPresetById(id: string): ModelPreset | undefined {
 }
 
 export function getDefaultPreset(): ModelPreset {
-  return BUILTIN_MODELS[0] // DeepSeek V4.1 Flash
+  return BUILTIN_MODELS[0] // 硅基流动 Qwen2.5-7B-Instruct（永久免费）
 }

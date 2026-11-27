@@ -18,6 +18,7 @@ import { getPlatformsMeta } from '../../shared/platform'
 // 求职画像 · 底线 · 自主授权 已迁至「简历管理」模块（与简历绑定，此处不再重复展示）
 import { NotificationSettingsCard } from '../../popup/components/NotificationSettingsCard'
 import { ExternalAiCard } from '../components/ExternalAiCard'
+import { SiliconFlowPromoCard } from '../components/SiliconFlowPromoCard'
 import { Key, Zap, Shield, ChevronDown, ExternalLink, AlertTriangle, Globe, Plus, X, Bug, Trash2 } from 'lucide-react'
 
 export default function Settings() {
@@ -202,6 +203,9 @@ export default function Settings() {
           <p className="text-xs text-text-muted mt-1.5">默认按当前网址自动识别招聘平台；如自动识别失败，可手动指定。</p>
         </div>
       </Card>
+
+      {/* 零成本 AI 方案：硅基流动注册认证领 16 元 */}
+      <SiliconFlowPromoCard />
 
       {/* AI Model */}
       <Card>
@@ -400,6 +404,40 @@ export default function Settings() {
               </div>
             </div>
           )}
+
+          {/* 模型网关：备用模型 + 响应缓存 */}
+          <div className="grid grid-cols-2 gap-4 p-3 rounded-xl bg-surface-dark border border-surface-hairline">
+            <div>
+              <label className="text-xs text-text-muted mb-1.5 block">备用模型（同供应商）</label>
+              <input
+                type="text"
+                value={settings.aiFallbackModels || ''}
+                onChange={(e) => handleSave({ aiFallbackModels: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg bg-surface-darkest border border-surface-hairline text-sm text-text-primary placeholder-text-muted focus:border-primary-light focus:outline-none"
+                placeholder="model-b, model-c"
+              />
+              <p className="text-xs text-text-muted mt-1">仅 429 / 5xx / 模型失效时切换；不要填其它厂商，Key 不通用。</p>
+            </div>
+            <div>
+              <label className="text-xs text-text-muted mb-1.5 block">缓存有效期（秒）</label>
+              <input
+                type="number"
+                min={1}
+                value={settings.aiCacheTtlSeconds || 600}
+                onChange={(e) => handleSave({ aiCacheTtlSeconds: Number(e.target.value) || 600 })}
+                className="w-full px-3 py-2 rounded-lg bg-surface-darkest border border-surface-hairline text-sm text-text-primary focus:border-primary-light focus:outline-none"
+              />
+              <label className="flex items-center gap-2 mt-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.aiCacheEnabled !== false}
+                  onChange={(e) => handleSave({ aiCacheEnabled: e.target.checked })}
+                  className="w-4 h-4 rounded accent-primary"
+                />
+                <span className="text-xs text-text-secondary">启用相同请求缓存（命中不耗 token）</span>
+              </label>
+            </div>
+          </div>
 
           {/* Toggle */}
           <label className="flex items-center gap-3 cursor-pointer">

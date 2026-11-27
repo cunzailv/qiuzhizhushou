@@ -36,6 +36,30 @@
 
 ---
 
+## 🎁 零成本用 AI · 硅基流动推广
+
+本项目所有 AI 能力（语义匹配评分、JD 理解、个性化打招呼话术）都走 OpenAI 兼容接口，**不绑定任何一家付费会员**。想零成本体验，推荐用硅基流动：
+
+> **注册并完成实名认证，领取 16 元奖励**，额度可直接用于本插件的模型调用 —— 不花钱买各大平台会员或充值，也能享受完整的 AI 能力。
+
+<table>
+  <tr>
+    <td align="center" width="180">
+      <a href="https://cloud.siliconflow.cn/i/62b1xJEA" target="_blank">
+        <img src="docs/assets/share_sf-siliconflow.png" alt="硅基流动注册二维码" width="160">
+      </a>
+      <br><sub>扫码注册 · 认证领 16 元</sub>
+    </td>
+    <td>
+      <b>接入方式</b>：注册后在控制台创建 API Key，回到插件「设置 → AI 模型配置」，选择 <b>OpenAI 兼容 / 自定义模型</b>，填入硅基流动的密钥与模型名即可。<br><br>
+      <b>奖励用途</b>：AI 语义精评、岗位 JD 结构化、简历画像、打招呼话术生成等全部模型调用，按量抵扣，不额外收费。<br><br>
+      <a href="https://cloud.siliconflow.cn/i/62b1xJEA" target="_blank"><b>立即注册 →</b></a>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 🎨 品牌与 Logo
 
 以 **「握手」** 为核心图形语言：招聘平台与求职者、AI 与用户之间的双向连接。

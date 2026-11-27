@@ -5,7 +5,8 @@ import { PROMPT_REGISTRY, setPrompt, resetPrompt, getPromptOverrides } from '../
 import { AGENT_ROLES, getAgentRole, setAgentRole, type AgentRoleId } from '../../shared/agent/agent-role'
 import { listSkills, setSkillEnabled, deleteSkill } from '../../shared/agent/skill-memory'
 import type { AgentSkill } from '../../shared/agent/types'
-import { Bot, Sparkles, MessagesSquare, Cog, Save, RotateCcw, Trash2, Power } from 'lucide-react'
+import { Bot, Sparkles, MessagesSquare, Cog, Save, RotateCcw, Trash2, Power, ShieldCheck } from 'lucide-react'
+import { runAgentEvals, type EvalReport } from '../../shared/agent/agent-eval'
 
 const CATEGORY_META: Record<string, { label: string; icon: React.ReactNode; desc: string }> = {
   ai: { label: 'AI 分析', icon: <Sparkles className="w-4 h-4" />, desc: '匹配评分、简历画像、JD 分析等分析类提示词' },
@@ -25,6 +26,7 @@ export default function Agent() {
   const [dirty, setDirty] = useState<Set<string>>(new Set())
   const [skills, setSkills] = useState<AgentSkill[]>([])
   const [toast, setToast] = useState<{ visible: boolean; message: string; type: 'success' | 'error' | 'warning' | 'info' }>({ visible: false, message: '', type: 'info' })
+  const [evalReport, setEvalReport] = useState<EvalReport | null>(null)
 
   useEffect(() => {
     loadAll()
@@ -86,6 +88,17 @@ export default function Agent() {
     showToast('技能已删除', 'info')
   }
 
+  function handleRunEvals() {
+    const report = runAgentEvals()
+    setEvalReport(report)
+    showToast(
+      report.failed === 0
+        ? `策略评测通过：${report.passed}/${report.total}`
+        : `策略评测发现 ${report.failed} 项失败`,
+      report.failed === 0 ? 'success' : 'warning',
+    )
+  }
+
   const changedCount = dirty.size
 
   return (
@@ -128,6 +141,44 @@ export default function Agent() {
             </button>
           ))}
         </div>
+      </Card>
+
+      {/* AI 策略评测集 */}
+      <Card>
+        <div className="flex items-center justify-between mb-1">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-primary-light" />
+            <span className="font-medium text-text-primary">策略评测</span>
+          </div>
+          <button
+            onClick={handleRunEvals}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent text-white text-xs font-medium hover:opacity-90"
+          >
+            运行评测
+          </button>
+        </div>
+        <p className="text-xs text-text-muted mb-4">用固定 golden case 检查沟通硬闸门、必达门槛、岗位方向与简历纠错，不消耗 AI 额度。</p>
+
+        {evalReport ? (
+          <div>
+            <p className={`text-sm font-medium ${evalReport.failed === 0 ? 'text-success' : 'text-warning'}`}>
+              {evalReport.failed === 0 ? '全部通过' : '存在失败项'} · {evalReport.passed}/{evalReport.total}
+            </p>
+            <div className="mt-3 space-y-2">
+              {evalReport.results.map((r) => (
+                <div key={r.id} className="flex items-start gap-2 text-xs">
+                  <span className={r.passed ? 'text-success' : 'text-danger'}>{r.passed ? '✓' : '✗'}</span>
+                  <div className="min-w-0">
+                    <span className="text-text-primary">{r.group} · {r.name}</span>
+                    {!r.passed && <p className="text-text-muted mt-0.5">{r.detail}</p>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-text-muted">点击「运行评测」查看当前策略是否仍然正确。</p>
+        )}
       </Card>
 
       {/* 提示词编辑（F1） */}

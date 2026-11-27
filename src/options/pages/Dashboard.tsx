@@ -9,6 +9,7 @@ import type { Application } from '../../shared/types/application'
 import { APPLICATION_STATUS_LABELS } from '../../shared/types/application'
 import { formatRelativeTime } from '../../shared/utils/date'
 import { SetupChecklist } from '../../components/setup-checklist'
+import { AiUsageCard } from '../components/AiUsageCard'
 import {
   TrendingUp, Send, Eye, CalendarCheck, Target, FileText, Ban, Compass, Sparkles, ArrowUpRight,
 } from 'lucide-react'
@@ -95,6 +96,9 @@ export default function Dashboard({ onNavigate }: DashboardProps = {}) {
           </Card>
         ))}
       </div>
+
+      {/* AI 成本治理：真实 token usage / 估算成本 / 缓存命中 */}
+      <AiUsageCard />
 
       {/* 职业状态看板（E4 职业镜子） */}
       <Card className="p-5">

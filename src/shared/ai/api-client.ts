@@ -2,8 +2,22 @@ import { getSetting } from '../db/settings-store'
 import { getPresetById } from './model-presets'
 import { consumeAiCall, getAiBudgetLimit, getAiUsageToday } from './ai-budget'
 import { reportError } from '../db/error-report'
+import { recordAiUsage } from '../db/ai-usage-store'
+import {
+  buildCacheKey,
+  createTraceId,
+  getCachedResponse,
+  parseFallbackModels,
+  resolveCandidates,
+  setCachedResponse,
+  shouldFallback,
+  type GatewaySettings,
+} from './model-gateway'
+import { estimateTextTokens, estimateUsageCost, extractTokenUsage } from './usage'
+
 interface ChatCompletionResponse {
   choices: Array<{ message: { content: string } }>
+  usage?: unknown
 }
 
 /** 图片输入：支持 data URL、裸 base64 或公网 http(s) 地址 */
@@ -108,51 +122,125 @@ async function shouldRetry(attempt: number, error: unknown): Promise<boolean> {
   return false
 }
 
-/** 根据设置解析最终的 baseUrl 和 modelName（预设优先，自定义覆盖） */
-async function resolveAISettings(): Promise<{ baseUrl: string; apiKey: string; modelName: string }> {
-  const modelPreset = await getSetting<string>('modelPreset', 'deepseek')
+function readCacheEnabled(raw: unknown): boolean {
+  if (raw === true || raw === 1 || raw === 'true') return true
+  if (raw === false || raw === 0 || raw === 'false' || raw === '') return false
+  return true
+}
+
+/** 根据设置解析最终的网关参数（预设优先，自定义覆盖） */
+async function resolveAISettings(): Promise<GatewaySettings> {
+  const modelPreset = await getSetting<string>('modelPreset', 'siliconflow')
   const apiKey = await getSetting<string>('apiKey', '')
+  const fallbackRaw = await getSetting<unknown>('aiFallbackModels', '')
+  const configuredFallback = parseFallbackModels(fallbackRaw)
+  const cacheEnabled = readCacheEnabled(await getSetting<unknown>('aiCacheEnabled', true))
+  const cacheTtlSeconds = Number(await getSetting<unknown>('aiCacheTtlSeconds', 600)) || 600
 
   // 自定义模式：读取用户手动填入的值
   if (modelPreset === 'custom') {
     const baseUrl = await getSetting<string>('apiBaseUrl', 'https://api.openai.com/v1')
     const modelName = await getSetting<string>('modelName', 'gpt-4o-mini')
-    return { baseUrl, apiKey, modelName }
+    return {
+      baseUrl, apiKey, modelName, presetId: 'custom',
+      fallbackModels: configuredFallback, cacheEnabled, cacheTtlSeconds,
+    }
   }
 
   // 内置预设模式：从预设读取，同时允许用户覆盖
   const preset = getPresetById(modelPreset)
-  const baseUrl = (await getSetting<string>('apiBaseUrl', '')) || preset?.baseUrl || 'https://api.deepseek.com/v1'
-  const modelName = (await getSetting<string>('modelName', '')) || preset?.modelName || 'deepseek-flash'
+  const baseUrl = (await getSetting<string>('apiBaseUrl', '')) || preset?.baseUrl || 'https://api.siliconflow.cn/v1'
+  const modelName = (await getSetting<string>('modelName', '')) || preset?.modelName || 'Qwen/Qwen2.5-7B-Instruct'
+  const fallbackModels = configuredFallback.length > 0 ? configuredFallback : (preset?.fallbackModels || [])
 
-  return { baseUrl, apiKey, modelName }
+  return {
+    baseUrl, apiKey, modelName, presetId: modelPreset,
+    fallbackModels, cacheEnabled, cacheTtlSeconds,
+  }
+}
+
+async function requestChatCompletion(
+  candidate: { baseUrl: string; apiKey: string; modelName: string },
+  body: string,
+): Promise<{ response?: Response; error?: unknown }> {
+  const url = `${candidate.baseUrl.replace(/\/$/, '')}/chat/completions`
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 30000)
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${candidate.apiKey}`,
+        },
+        body,
+        signal: controller.signal,
+      })
+      clearTimeout(timeout)
+      return { response }
+    } catch (err) {
+      clearTimeout(timeout)
+      if (!(await shouldRetry(attempt, err))) return { error: err }
+    }
+  }
+  return {}
 }
 
 export async function chatCompletion(
   systemPrompt: string,
   userMessage: string,
   temperature = 0.3,
-  opts?: { bypassBudget?: boolean; images?: ChatImageInput[] }
-): Promise<string> {
-  const { baseUrl, apiKey, modelName } = await resolveAISettings()
-
-  if (!apiKey || !baseUrl) {
-    return ''
+  opts?: {
+    bypassBudget?: boolean
+    images?: ChatImageInput[]
+    /** 成本归属：match / greeting / jd / resume 等，便于看板按功能归集 */
+    feature?: string
+    /** 跳过缓存，用于测试连接或强制刷新 */
+    forceFresh?: boolean
   }
+): Promise<string> {
+  const settings = await resolveAISettings()
+  const { baseUrl, apiKey } = settings
 
-  // 图片输入前先确认模型支持视觉，避免把图片发给纯文本模型白跑一次 400
+  if (!apiKey || !baseUrl) return ''
+
   const images = opts?.images?.filter((img) => img && img.data && img.data.trim())
-  if (images && images.length > 0 && !isVisionCapableModel(modelName)) {
-    console.warn(`[AI] 当前模型 ${modelName} 不支持图片输入，本次仅发送文本`)
+  if (images && images.length > 0 && !isVisionCapableModel(settings.modelName)) {
+    console.warn(`[AI] 当前模型 ${settings.modelName} 不支持图片输入，本次仅发送文本`)
     void reportError({
       source: 'ai.api',
-      message: `模型 ${modelName} 不支持图片输入，已自动降级为纯文本调用`,
+      message: `模型 ${settings.modelName} 不支持图片输入，已自动降级为纯文本调用`,
     })
   }
-  const usableImages = images && isVisionCapableModel(modelName) ? images : undefined
+  const usableImages = images && isVisionCapableModel(settings.modelName) ? images : undefined
+
+  const feature = opts?.feature || 'general'
+  const traceId = createTraceId()
+  const maxTokens = 1500
+  const cacheKey = buildCacheKey({
+    baseUrl,
+    modelName: settings.modelName,
+    systemPrompt,
+    userMessage,
+    temperature,
+    maxTokens,
+  })
+
+  // L1 缓存：命中不消耗调用预算，也不产生 token 成本
+  if (!opts?.forceFresh && settings.cacheEnabled && !usableImages?.length) {
+    const cached = getCachedResponse(cacheKey)
+    if (cached !== undefined) {
+      void recordAiUsage({
+        traceId, model: settings.modelName, presetId: settings.presetId, feature,
+        promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedTokens: false,
+        costUsd: 0, costCny: 0, costKnown: true, cached: true, fallback: false,
+      })
+      return cached
+    }
+  }
 
   // C4：每日 AI 预算护栏——超限直接返回空串，由调用方回退本地逻辑
-  // 测试连接等诊断调用可通过 bypassBudget 跳过护栏
   if (!opts?.bypassBudget) {
     const remaining = await consumeAiCall()
     if (remaining < 0) {
@@ -161,71 +249,109 @@ export async function chatCompletion(
     }
   }
 
-  const url = `${baseUrl.replace(/\/$/, '')}/chat/completions`
+  const candidates = resolveCandidates(settings)
+    .filter((candidate) => !usableImages?.length || isVisionCapableModel(candidate.modelName))
 
-  const body = JSON.stringify({
-    model: modelName,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: buildUserContent(userMessage, usableImages) },
-    ],
-    temperature,
-    max_tokens: 1500,
-  })
+  let lastFailure: { kind: 'network' | 'http' | 'model'; message: string; model: string } | undefined
 
-  let response: Response | undefined
-  let lastError: unknown
-  for (let attempt = 0; attempt < 3; attempt++) {
-    // 每次尝试使用新的 AbortController（已 abort 的 signal 不可复用）
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 30000)
-    try {
-      response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body,
-        signal: controller.signal,
-      })
-      clearTimeout(timeout)
-      break
-    } catch (err) {
-      clearTimeout(timeout)
-      lastError = err
-      if (!(await shouldRetry(attempt, err))) break
+  for (let index = 0; index < candidates.length; index++) {
+    const candidate = candidates[index]
+    const body = JSON.stringify({
+      model: candidate.modelName,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: buildUserContent(userMessage, usableImages) },
+      ],
+      temperature,
+      max_tokens: maxTokens,
+    })
+
+    const { response, error } = await requestChatCompletion(candidate, body)
+    if (!response) {
+      const msg = error instanceof Error ? error.message : String(error || '未知网络错误')
+      lastFailure = { kind: 'network', message: `网络请求失败：${msg}`, model: candidate.modelName }
+      continue
     }
+
+    if (!response.ok) {
+      const errorText = await response.text()
+      const kind = (response.status === 400 || response.status === 404) &&
+        /(model|模型|not.?exist|invalid|does not exist)/i.test(errorText)
+        ? 'model' : 'http'
+      lastFailure = {
+        kind,
+        message: `HTTP ${response.status}：${errorText.slice(0, 160)}`,
+        model: candidate.modelName,
+      }
+      console.error(`AI API error: ${response.status} - ${errorText}`)
+      if (shouldFallback(response.status, errorText) && index < candidates.length - 1) {
+        console.warn(`[AI-GATEWAY] ${candidate.modelName} 失败，尝试备用模型 ${candidates[index + 1].modelName}`)
+        continue
+      }
+      void reportError({
+        source: 'ai.api',
+        message: `chatCompletion HTTP ${response.status}: ${errorText.slice(0, 200)}`,
+        dedupeWindowMs: 60_000,
+      })
+      void markAiFailure(kind, lastFailure.message, candidate.modelName)
+      return ''
+    }
+
+    let data: ChatCompletionResponse
+    try {
+      data = await response.json()
+    } catch {
+      lastFailure = { kind: 'model', message: '接口响应解析失败', model: candidate.modelName }
+      continue
+    }
+
+    const content = data.choices?.[0]?.message?.content || ''
+    if (!content) {
+      lastFailure = { kind: 'model', message: '接口未返回内容', model: candidate.modelName }
+      continue
+    }
+
+    const usage = extractTokenUsage(data) || (() => {
+      const promptTokens = estimateTextTokens(`${systemPrompt} ${userMessage}`)
+      const completionTokens = estimateTextTokens(content)
+      return {
+        promptTokens,
+        completionTokens,
+        totalTokens: promptTokens + completionTokens,
+        estimated: true,
+      }
+    })()
+    const preset = getPresetById(candidate.presetId)
+    const cost = estimateUsageCost(candidate.modelName, usage, preset?.free === true)
+    void recordAiUsage({
+      traceId,
+      model: candidate.modelName,
+      presetId: candidate.presetId,
+      feature,
+      promptTokens: usage.promptTokens,
+      completionTokens: usage.completionTokens,
+      totalTokens: usage.totalTokens,
+      estimatedTokens: usage.estimated,
+      costUsd: cost.costUsd,
+      costCny: cost.costCny,
+      costKnown: cost.known,
+      cached: false,
+      fallback: candidate.fallback,
+    })
+
+    void clearAiFailure()
+    if (settings.cacheEnabled && !usableImages?.length) {
+      setCachedResponse(cacheKey, content, settings.cacheTtlSeconds)
+    }
+    return content
   }
 
-  if (!response) {
-    const msg = lastError instanceof Error ? lastError.message : String(lastError)
-    console.error(`[AI] 请求失败：${msg}`)
-    void reportError({ source: 'ai.api', message: `chatCompletion 请求失败: ${msg}`, dedupeWindowMs: 60_000 })
-    void markAiFailure('network', `网络请求失败：${msg}`, modelName)
-    return ''
-  }
-
-  if (!response.ok) {
-    const errorText = await response.text()
-    console.error(`AI API error: ${response.status} - ${errorText}`)
-    void reportError({ source: 'ai.api', message: `chatCompletion HTTP ${response.status}: ${errorText.slice(0, 200)}`, dedupeWindowMs: 60_000 })
-    // 400/404 且报错文本提到模型名 → 模型名失效，是最常见的静默降级原因
-    const lookedLikeModelError =
-      (response.status === 400 || response.status === 404) &&
-      /(model|模型|not.?exist|invalid|does not exist)/i.test(errorText)
-    void markAiFailure(
-      lookedLikeModelError ? 'model' : 'http',
-      `HTTP ${response.status}：${errorText.slice(0, 160)}`,
-      modelName,
-    )
-    return ''
-  }
-
-  const data: ChatCompletionResponse = await response.json()
-  const content = data.choices?.[0]?.message?.content || ''
-  if (content) void clearAiFailure()
-  return content
+  const msg = lastFailure?.message || '未知错误'
+  const model = lastFailure?.model || settings.modelName
+  console.error(`[AI] 请求失败：${msg}`)
+  void reportError({ source: 'ai.api', message: `chatCompletion 请求失败: ${msg}`, dedupeWindowMs: 60_000 })
+  void markAiFailure(lastFailure?.kind || 'network', msg, model)
+  return ''
 }
 
 /**

@@ -18,6 +18,12 @@ export interface PluginSettings {
   apiKey: string
   modelName: string            // 自定义时覆盖
   aiEnabled: boolean
+  /** 同供应商备用模型，逗号分隔；仅 429/5xx/模型失效时切换 */
+  aiFallbackModels: string
+  /** 相同请求的 L1 响应缓存开关 */
+  aiCacheEnabled: boolean
+  /** 缓存有效期（秒） */
+  aiCacheTtlSeconds: number
 
   // Anti-bot settings
   dailyLimit: number
@@ -60,11 +66,14 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   // 节奏参数统一取「保守档」，避免首次安装就以激进参数跑（原默认 dailyLimit 10000 / 2-8s）
   ...CONSERVATIVE_VALUES,
   safetyProfile: DEFAULT_SAFETY_PROFILE,
-  modelPreset: 'deepseek',
-  apiBaseUrl: 'https://api.deepseek.com/v1',
+  modelPreset: 'siliconflow',
+  apiBaseUrl: 'https://api.siliconflow.cn/v1',
   apiKey: '',
-  modelName: 'deepseek-flash',
+  modelName: 'Qwen/Qwen2.5-7B-Instruct',
   aiEnabled: false,
+  aiFallbackModels: '',
+  aiCacheEnabled: true,
+  aiCacheTtlSeconds: 600,
   panelState: 'expanded',
   liepinResumeMode: false,
   manualAutoPagination: true,

@@ -6,6 +6,7 @@ import type { CompanyMemory, DecisionLog, FollowUpSuggestion } from '../types/bu
 import type { AuditRecord } from './audit-store'
 import type { CareerProfile } from './career-store'
 import type { Experience } from '../types/experience'
+import type { AiUsageRecord } from '../types/ai-usage'
 
 export interface InterviewEvent {
   id: string
@@ -80,6 +81,7 @@ export class BossZhipinDB extends Dexie {
   applyRuns!: Table<ApplyRunRecord, string>
   errors!: Table<ErrorRecord, string>
   experiences!: Table<Experience, string>
+  aiUsage!: Table<AiUsageRecord, number>
 
   constructor() {
     super('BossZhipinAssistant')
@@ -145,6 +147,11 @@ export class BossZhipinDB extends Dexie {
     // L3 经验记忆：从真实投递结果归纳的可检索判断，带证据、可过期、可驳回
     this.version(9).stores({
       experiences: 'id, pattern, verdict, sampleSize, expiresAt, createdAt, enabled',
+    })
+
+    // 成本治理：真实 token usage + traceId，支持按功能/模型归集
+    this.version(10).stores({
+      aiUsage: '++id, at, date, traceId, model, presetId, feature, cached',
     })
   }
 }
