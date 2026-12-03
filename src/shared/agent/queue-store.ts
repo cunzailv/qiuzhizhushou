@@ -95,7 +95,7 @@ export interface Campaign {
   id: string
   createdAt: string
   status: 'running' | 'paused' | 'done' | 'aborted'
-  pausedReason?: 'captcha' | 'user' | 'rate' | 'blocked' | 'no_source'
+  pausedReason?: 'captcha' | 'user' | 'rate' | 'blocked' | 'no_source' | 'error'
   tasks: ApplyTask[]
   quotas: Record<PlatformId, PlatformCampaignQuota>
   windows: TimeWindow[]

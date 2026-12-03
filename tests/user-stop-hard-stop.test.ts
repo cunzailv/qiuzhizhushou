@@ -201,7 +201,7 @@ describe('全链路静态契约：每个复活入口都必须过停机锁', () =
       .toContain('setUserStopped(true)')
   })
 
-  it('看门狗注册、验证码自愈、成功页补记、自动补采四处都有停机早退', () => {
+  it('看门狗注册、成功页补记、自动补采三处有停机早退；验证码自愈改为绝不自动恢复', () => {
     const src = read(SERVICE)
     const section = (start: string, end?: string) => {
       const from = src.indexOf(start)
@@ -209,9 +209,16 @@ describe('全链路静态契约：每个复活入口都必须过停机锁', () =
       return src.slice(from, end ? src.indexOf(end, from) : from + 900)
     }
     expect(section('export async function ensureWatchdogAlarm')).toContain('readUserStopped()')
-    expect(section('export async function resumeFalseCaptchaPauseIfNeeded')).toContain('readUserStopped()')
     expect(section('export async function recordApplySuccessFromUrl')).toContain('readUserStopped()')
     expect(section('triggerAutoCollect: async ()')).toContain('readUserStopped()')
+    // 验证码自愈（历史遗留函数）改为绝不自动恢复：不再复活验证码挂起，避免重载后继续猛点加速封号
+    const captchaHeal = section(
+      'export async function resumeFalseCaptchaPauseIfNeeded',
+      'export async function resumeSchedulerIfNeeded',
+    )
+    expect(captchaHeal).toContain('void 0')
+    expect(captchaHeal).toContain('不再自动恢复')
+    expect(captchaHeal).not.toContain('resumeAgentCampaign')
     expect(src).toContain('userStopped: await readUserStopped()')
     expect(src).toContain('userStopped?: boolean')
     expect(src).toContain('?.userStopped')

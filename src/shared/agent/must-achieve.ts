@@ -238,7 +238,7 @@ export function resolveCollectMaxJobs(base: number, mustAchieve: boolean): numbe
 export const MUST_ACHIEVE_WATCHDOG_ALARM = 'must-achieve-watchdog'
 /** Chrome MV3 alarm 最小周期为 1 分钟 */
 export const MUST_ACHIEVE_WATCHDOG_PERIOD_MINUTES = 1
-/** 账号受限熔断后的安全冷却：到点自动恢复，且由服务层绕开该平台 */
+/** 安全事件（验证码 / 账号受限 / 报错 / 日限）挂起后，看门狗的重查间隔：仅定期复查是否已被人工解除，绝不自动恢复 */
 export const MUST_ACHIEVE_BLOCK_COOLDOWN_MS = 15 * 60_000
 /** 用户手动暂停后的宽限期：到期仍回来完成目标（想彻底停就关掉必达模式） */
 export const MUST_ACHIEVE_MANUAL_PAUSE_MS = 5 * 60_000
@@ -247,7 +247,7 @@ export const MUST_ACHIEVE_EXHAUSTED_RETRY_MS = 30_000
 
 export interface MustAchieveWatchdogInput {
   status: 'running' | 'paused' | 'done' | 'aborted'
-  pausedReason?: 'captcha' | 'user' | 'rate' | 'blocked' | 'no_source'
+  pausedReason?: 'captcha' | 'user' | 'rate' | 'blocked' | 'no_source' | 'error'
   /** 用户主动关闭了 AIbot：最高优先级，任何必达规则都不许复活 */
   userStopped?: boolean
   /** 最近一次挂起时间戳；0 / 缺失代表历史脏数据，按「已挂起足够久」处理 */
@@ -267,12 +267,12 @@ export type MustAchieveWatchdogAction =
 /**
  * 判断本轮看门狗该做什么。纯函数，不碰 storage / alarm，便于单测穷举状态组合。
  *
- * 安全边界：
+ * 安全边界（安全底线凌驾于「目标必达」）：
  *  - **用户主动关闭 AIbot → 一律 idle**，绝不与「目标必达」对抗；
  *  - 目标已达成 / 未启用必达 → 完全不干预，用户想停就停；
- *  - 账号受限 → 冷却 15 分钟（继续猛点会加重账号处罚），到点自动恢复；
- *  - 人工暂停 / 被误判 done → 宽限 5 分钟后自动回来，并明确留痕；
- *  - 验证码 / 无来源 / 日限等系统自己造成的挂起 → **立即恢复**，一刻不等。
+ *  - 验证码 / 账号受限 / 连续报错 / 日限 / 已终止 → **绝不自动恢复**，必须人工解除；
+ *  - 人工暂停 / 被误判 done → 宽限 5 分钟后自动回来（目标必达的核心语义）；
+ *  - 无来源 / 未知原因 → 立即恢复，一刻不等。
  */
 export function decideMustAchieveWatchdog(
   input: MustAchieveWatchdogInput,
@@ -284,21 +284,28 @@ export function decideMustAchieveWatchdog(
   if (input.status === 'running') return { kind: 'idle' }
 
   const progress = `已确认 ${input.applied}/${input.targetJobs}`
+
+  // 安全事件（验证码 / 账号受限 / 连续报错 / 日限 / 已终止）：
+  // 必达模式也绝不自动恢复，必须等人工解除。继续猛点只会加重账号风控（封号），
+  // 安全底线凌驾于「目标必达」之上。
+  if (
+    input.pausedReason === 'captcha' ||
+    input.pausedReason === 'blocked' ||
+    input.pausedReason === 'error' ||
+    input.pausedReason === 'rate' ||
+    input.status === 'aborted'
+  ) {
+    return {
+      kind: 'wait',
+      reason: `安全事件挂起，等待人工处理，绝不自动恢复（${progress}）`,
+      retryMs: MUST_ACHIEVE_BLOCK_COOLDOWN_MS,
+    }
+  }
+
   // pausedAt 缺失时不能算「刚暂停」，否则历史脏数据会把目标永久卡在 wait
   const elapsed = input.pausedAt > 0
     ? Math.max(0, input.now - input.pausedAt)
     : Number.POSITIVE_INFINITY
-
-  if (input.pausedReason === 'blocked' || input.status === 'aborted') {
-    if (elapsed < MUST_ACHIEVE_BLOCK_COOLDOWN_MS) {
-      return {
-        kind: 'wait',
-        reason: `账号安全熔断冷却中（${progress}）`,
-        retryMs: Math.max(1_000, MUST_ACHIEVE_BLOCK_COOLDOWN_MS - elapsed),
-      }
-    }
-    return { kind: 'resume', reason: `账号安全冷却结束，继续冲刺目标（${progress}）` }
-  }
 
   if (input.pausedReason === 'user' || input.status === 'done') {
     if (elapsed < MUST_ACHIEVE_MANUAL_PAUSE_MS) {
@@ -314,7 +321,7 @@ export function decideMustAchieveWatchdog(
     }
   }
 
-  // captcha / no_source / rate / 未知原因：都是系统自己设的出口，必达模式不认
+  // no_source / 未知原因：系统自设出口（非安全事件），必达模式立即恢复
   return {
     kind: 'resume',
     reason: `流水线被挂起（${input.pausedReason || input.status}），${progress}，必达目标未达成，立即恢复`,

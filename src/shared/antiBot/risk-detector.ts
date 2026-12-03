@@ -169,11 +169,13 @@ export function scanRisk(platform?: PlatformRiskConfig): RiskSignal | null {
     return signal
   }
 
-  // Daily communication cap is a hard stop — same severity as a block.
+  // Daily communication cap is a hard stop — 发满归入 rate_limit（额度用尽），
+  // 由 background 的 rate 分支切出该平台并轮转，而不是当 block（账号异常）处理。
+  // 否则「发满」会走 block 分支 → 必达模式下继续猛点，加速账号被风控。
   const dailyLimit = detectDailyCommunicationLimit(platform?.dailyLimitMarkers)
   if (dailyLimit) {
     const signal: RiskSignal = {
-      type: 'block',
+      type: 'rate_limit',
       message: dailyLimit,
       detectedAt: new Date().toISOString(),
     }

@@ -125,8 +125,11 @@ describe('必达看门狗：用户关了就是关了', () => {
     ...patch,
   })
 
-  it('对照组：没有停机意图时，冷却结束确实会按原规则复活', () => {
-    expect(decideMustAchieveWatchdog(base()).kind).toBe('resume')
+  it('对照组：没有停机意图时，非安全挂起仍按原规则恢复', () => {
+    expect(decideMustAchieveWatchdog(base({
+      status: 'paused',
+      pausedReason: 'no_source',
+    })).kind).toBe('resume')
   })
 
   it('停机意图优先于所有复活规则', () => {
@@ -143,7 +146,11 @@ describe('必达看门狗：用户关了就是关了', () => {
   })
 
   it('userStopped=false 不改变既有语义', () => {
-    expect(decideMustAchieveWatchdog(base({ userStopped: false })).kind).toBe('resume')
+    expect(decideMustAchieveWatchdog(base({
+      status: 'paused',
+      pausedReason: 'no_source',
+      userStopped: false,
+    })).kind).toBe('resume')
   })
 })
 

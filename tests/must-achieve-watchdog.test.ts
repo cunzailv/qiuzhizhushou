@@ -58,14 +58,20 @@ describe('目标必达看门狗：状态复活判定（纯函数）', () => {
     expect(decideMustAchieveWatchdog(base({ status: 'running' }))).toEqual({ kind: 'idle' })
   })
 
-  it.each(['captcha', 'no_source', 'rate'] as const)(
-    '系统自设的挂起原因 %s（16/80 未达成）→ 立即恢复',
+  it.each(['captcha', 'rate', 'blocked', 'error'] as const)(
+    '安全事件挂起原因 %s（16/80 未达成）→ 绝不自动恢复，等待人工',
     (pausedReason) => {
       const action = decideMustAchieveWatchdog(base({ pausedReason }))
-      expect(action.kind).toBe('resume')
+      expect(action.kind).toBe('wait')
       expect((action as { reason: string }).reason).toContain('16/80')
     },
   )
+
+  it('系统自设的非安全挂起原因 no_source（16/80 未达成）→ 立即恢复', () => {
+    const action = decideMustAchieveWatchdog(base({ pausedReason: 'no_source' }))
+    expect(action.kind).toBe('resume')
+    expect((action as { reason: string }).reason).toContain('16/80')
+  })
 
   it('被误判成 done 但只投了 16 份 → 立即恢复', () => {
     expect(decideMustAchieveWatchdog(base({ status: 'done', pausedReason: undefined })).kind)
@@ -93,23 +99,24 @@ describe('目标必达看门狗：状态复活判定（纯函数）', () => {
     })).kind).toBe('resume')
   })
 
-  it('账号受限冷却中 → 等待（继续猛点会加重处罚）', () => {
+  it('账号受限 → 等待（继续猛点会加重处罚，固定冷却周期复查，绝不自动恢复）', () => {
     const action = decideMustAchieveWatchdog(base({
       status: 'aborted',
       pausedReason: 'blocked',
       pausedAt: NOW - 60_000,
     }))
     expect(action.kind).toBe('wait')
-    expect((action as { retryMs: number }).retryMs)
-      .toBe(MUST_ACHIEVE_BLOCK_COOLDOWN_MS - 60_000)
+    expect((action as { retryMs: number }).retryMs).toBe(MUST_ACHIEVE_BLOCK_COOLDOWN_MS)
   })
 
-  it('账号冷却 15 分钟到点 → 自动恢复，不再永久停机', () => {
-    expect(decideMustAchieveWatchdog(base({
+  it('账号受限即使冷却到点 → 绝不自动恢复，等待人工解除', () => {
+    const action = decideMustAchieveWatchdog(base({
       status: 'aborted',
       pausedReason: 'blocked',
       pausedAt: NOW - MUST_ACHIEVE_BLOCK_COOLDOWN_MS - 1,
-    })).kind).toBe('resume')
+    }))
+    expect(action.kind).toBe('wait')
+    expect((action as { reason: string }).reason).toContain('绝不自动恢复')
   })
 
   it('等待时间永远不为 0 或负数，避免忙轮询', () => {
@@ -186,12 +193,11 @@ describe('目标必达看门狗：真实接线契约', () => {
     expect(service).toContain('if (keywordInfo.exhausted) return false')
   })
 
-  it('账号受限在必达模式只熔断单平台，其它平台继续投', () => {
+  it('账号受限在必达模式也全量熔断，绝不继续猛点其它平台', () => {
     const service = read(SERVICE)
-    expect(service).toContain('其余平台继续投递直到目标达成')
-    expect(service).toContain('await markPlatformExhausted(task.platform)')
-    // 非必达模式才允许整机 abort
     expect(service).toContain("await abortAgentCampaign('blocked')")
+    expect(service).toContain('账号安全优先于目标必达')
+    expect(service).not.toContain('其余平台继续投递直到目标达成')
   })
 
   it('人工暂停是宽限，关闭 AIbot 则是彻底停止（不再 15 分钟后自己复活）', () => {

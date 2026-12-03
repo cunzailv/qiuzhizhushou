@@ -156,6 +156,20 @@ const consecutiveNotFoundMap: Partial<Record<PlatformId, number>> = {}
 /** 连续「点了按钮但平台没确认」的次数，用于提示用户检查登录态 / 风控 / 页面结构 */
 const consecutiveUnverifiedMap: Partial<Record<PlatformId, number>> = {}
 const UNVERIFIED_ALERT_THRESHOLD = 3
+/**
+ * 连续「连接不上平台页面 / 页面通信异常」的次数，按平台累计。
+ * 超过阈值即全量停机：连接失败 / 一直报错必须自动暂停，绝不能无限重试，
+ * 否则会持续对平台发起异常访问，加速账号被风控（用户被 Boss 封号正是这个原因）。
+ */
+const consecutiveExecErrorMap: Partial<Record<PlatformId, number>> = {}
+const EXEC_ERROR_PAUSE_THRESHOLD = 5
+
+/** 累计一次执行层连接 / 通信错误；达到阈值返回 true（调用方据此全量停机） */
+function registerExecError(platform: PlatformId): boolean {
+  const streak = (consecutiveExecErrorMap[platform] || 0) + 1
+  consecutiveExecErrorMap[platform] = streak
+  return streak >= EXEC_ERROR_PAUSE_THRESHOLD
+}
 /** 「已尊重手动关闭平台」提示的节流，避免每轮接管刷屏 */
 let lastProtectedPlatformsNoteAt = 0
 
@@ -838,27 +852,14 @@ export async function cleanupDirtyJobTitles(): Promise<void> {
 }
 
 /**
- * 解除「验证码误报」造成的挂起。
- * 验证码检测已收窄为只看可见浮层，历史上因为整页文本命中而挂起的活动
- * 在扩展重载时自动恢复一次；若确实存在验证码，下一轮会再次挂起。
+ * 历史遗留：早期验证码检测会整页误判，重载时自动解除一次误报。
+ * 现在验证码检测已收窄为「只看真实可见浮层」，误判大幅减少；而「自动恢复验证码暂停」
+ * 是封号的主因之一——用户没解验证码，重载后又自动猛点，持续触发平台风控。
+ * 因此这里改为**绝不自动恢复**：验证码挂起只能由用户人工点「继续」解除。
  */
 export async function resumeFalseCaptchaPauseIfNeeded(): Promise<void> {
-  try {
-    // onInstalled 会无条件调本函数（扩展重载 / 浏览器启动），它是「把 paused 写回
-    // running」的复活入口。用户已停机时绝不能借验证码自愈把 bot 拉起来。
-    if (await readUserStopped()) return
-    const campaign = await getCampaign()
-    if (!campaign || campaign.status !== 'paused' || campaign.pausedReason !== 'captcha') return
-
-    await resumeAgentCampaign()
-    await appendCampaignLog(
-      '🔄 上次因验证码挂起，已自动恢复投递。如果页面确实弹了验证码，下一轮会再次挂起',
-      'info',
-    )
-    scheduleNextTick(2_000)
-  } catch (e) {
-    logWarn(MOD, 'resumeFalseCaptchaPauseIfNeeded', e)
-  }
+  // 不再自动恢复验证码挂起。保留函数签名以避免改动调用点，实际不做任何复活。
+  void 0
 }
 
 /**
@@ -1380,6 +1381,18 @@ export async function runCampaignTick(): Promise<void> {
         failReason: `无法打开或连接 ${task.platform} 页面`,
       })
       await appendCampaignLog(`❌ 无法建立与 ${task.platform} 页面的连接，任务跳过`, 'error')
+      if (registerExecError(task.platform)) {
+        await pauseAgentCampaign('error')
+        await appendCampaignLog(
+          `🛑 [${task.platform}] 已连续 ${EXEC_ERROR_PAUSE_THRESHOLD} 次无法建立页面连接，AIbot 自动暂停，避免无限重试触发平台风控。请检查网络、登录态与平台页面后手动点「继续」`,
+          'error',
+        )
+        sendNotification(
+          '⚠️ 连接失败，已自动暂停',
+          `连续 ${EXEC_ERROR_PAUSE_THRESHOLD} 次无法连接平台页面，AIbot 已自动暂停以保护账号。`,
+          2,
+        )
+      }
       scheduleNextTick(30_000)
       return
     }
@@ -1426,6 +1439,20 @@ export async function runCampaignTick(): Promise<void> {
           : `页面通信暂时不可用，待下轮重试: ${String(err)}`,
       })
       consecutiveNotFoundMap[task.platform] = 0
+      // 僵死连接已由通信层 reload 自愈，不计入连续失败；其余通信异常累计，
+      // 连续多次说明环境持续不可用（页面打不开 / 报错），必须停机而不是无限重试。
+      if (!stale && registerExecError(task.platform)) {
+        await pauseAgentCampaign('error')
+        await appendCampaignLog(
+          `🛑 [${task.platform}] 已连续 ${EXEC_ERROR_PAUSE_THRESHOLD} 次任务通信异常，AIbot 自动暂停，避免持续错误访问触发平台风控。请检查网络、登录态与平台页面后手动点「继续」`,
+          'error',
+        )
+        sendNotification(
+          '⚠️ 连续报错，已自动暂停',
+          `连续 ${EXEC_ERROR_PAUSE_THRESHOLD} 次任务通信异常，AIbot 已自动暂停以保护账号。`,
+          2,
+        )
+      }
       await appendCampaignLog(
         stale
           ? `🔄 任务执行通信异常：[${task.platform}] ${task.jobTitle} — 扩展重载导致页面脚本失联，通信层已尝试自动刷新后台页面，任务保留、下轮自动重试（${String(err)}）`
@@ -1959,55 +1986,24 @@ async function autoCollectJobsForCampaign(
 
 /** 处理 Content Script 返回的单任务执行结果 */
 async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskResult) {
-  const current = await getCampaign()
-  const progress = current ? summarizeQuotaProgress(current) : null
-  const mustAchieveActive =
-    !!current?.capacityGoal &&
-    isMustAchieve(current.capacityGoal) &&
-    !isGoalAchieved(current.capacityGoal, progress?.applied ?? 0)
-
   // 1. 验证码挂起处理
+  // 安全底线凌驾于「目标必达」：验证码意味着平台正在要求人机校验，此时继续点击
+  // 只会加重风控、加速封号。无论是否必达模式，一律全量停机等人工解除。
   if (result.riskDetected === 'captcha') {
     logWarn(MOD, 'handleTaskExecutionResult', `Captcha detected on ${task.platform}!`)
-
-    if (mustAchieveActive) {
-      /**
-       * 必达模式不整体停机：验证码是「这个平台此刻被挡住」，不是「目标可以放弃」。
-       * 把该平台临时标为耗尽（后台 10 分钟冷却后自动解除重试），其他平台继续投；
-       * 任务标 skipped 而不是 paused，冷却过后还能回收重投。
-       */
-      await updateTaskResult(task.id, {
-        status: 'skipped',
-        failReason: '命中验证码，本平台临时冷却，待重试',
-      })
-      await markPlatformExhausted(task.platform)
-      await appendCampaignLog(
-        `🚨 [${task.platform}] 检测到安全验证码！必达模式不整体停机：本平台已临时冷却（约 10 分钟后自动解除并重试），其它平台继续投递；当前平台已确认投递 ${progress?.applied ?? 0}/${current!.capacityGoal!.targetJobs}。请在浏览器中解除验证码。若页面上看不到验证码，多半是岗位描述/页脚字样导致的误判——直接点「继续」或重载扩展即可恢复`,
-        'error',
-      )
-      sendNotification(
-        '⚠️ 命中安全验证码 · 必达继续',
-        `平台 [${task.platform}] 已临时冷却，其余平台继续投递直到达标。请在浏览器里解除验证码。`,
-        2,
-      )
-      scheduleNextTick(30_000)
-    } else {
-      await updateTaskResult(task.id, {
-        status: 'paused',
-        failReason: '命中验证码，等待人工解除',
-      })
-      await pauseAgentCampaign('captcha')
-      await appendCampaignLog(
-        `🚨 [${task.platform}] 检测到安全验证码！AIbot 已紧急挂起，等待人工验证。若页面上看不到验证码，多半是岗位描述/页脚出现「验证码」「安全验证」等字样导致的误判——直接点「继续」或重载扩展即可恢复`,
-        'error',
-      )
-      sendNotification('⚠️ 命中安全验证码', `平台 [${task.platform}] 触发验证码，已自动挂起投递。请在浏览器中解除后点击“继续”。`, 2)
-    }
+    await updateTaskResult(task.id, {
+      status: 'paused',
+      failReason: '命中验证码，等待人工解除',
+    })
+    await pauseAgentCampaign('captcha')
+    await appendCampaignLog(
+      `🚨 [${task.platform}] 检测到安全验证码！AIbot 已紧急挂起，等待人工验证（验证码未解除前绝不继续访问，避免加重账号风控）。若页面上看不到验证码，多半是岗位描述/页脚出现「验证码」「安全验证」等字样导致的误判——直接点「继续」或重载扩展即可恢复`,
+      'error',
+    )
+    sendNotification('⚠️ 命中安全验证码', `平台 [${task.platform}] 触发验证码，已自动挂起投递。请在浏览器中解除后点击“继续”。`, 2)
     sendWebhookNotification({
       title: `🚨 命中安全验证码 (${task.platform})`,
-      content: mustAchieveActive
-        ? `⚠️ 平台【${task.platform}】触发图形验证码，该平台已临时冷却，其余平台继续投递直到目标达成。\n\n- **当前岗位**：${task.jobTitle} (${task.company})\n- **处理方式**：请在浏览器中完成验证码滑块/点选；冷却结束后会自动重试。`
-        : `⚠️ 平台【${task.platform}】触发图形验证码，AIbot 已安全挂起投递保护账号。\n\n- **当前岗位**：${task.jobTitle} (${task.company})\n- **处理方式**：请在浏览器中完成验证码滑块/点选，然后在插件面板点击“继续”。`,
+      content: `⚠️ 平台【${task.platform}】触发图形验证码，AIbot 已安全挂起投递保护账号。\n\n- **当前岗位**：${task.jobTitle} (${task.company})\n- **处理方式**：请在浏览器中完成验证码滑块/点选，然后在插件面板点击“继续”。`,
       type: 'risk_warning',
       extra: { platform: task.platform, taskId: task.id },
     }).catch(() => {})
@@ -2015,42 +2011,23 @@ async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskRes
   }
 
   // 2. 账号封禁处理
+  // 安全底线凌驾于「目标必达」：账号受限/风控封禁是最严重信号，继续点击只会加重处罚。
+  // 无论是否必达模式，一律全量终止，绝不继续猛点。
   if (result.riskDetected === 'block') {
     logError(MOD, 'handleTaskExecutionResult', `Account block risk detected on ${task.platform}! Aborting.`)
     await updateTaskResult(task.id, {
       status: 'failed',
       failReason: '账号异常/被风控封禁',
     })
-    if (mustAchieveActive) {
-      /**
-       * 旧版必达模式下也走 abortAgentCampaign('blocked')：一次性把 status 写成
-       * aborted，而调度只认 running —— 目标没达成却再也不会有人推进。
-       * 现在只熔断「出问题的这一个平台」（账号安全仍然优先），其它平台继续投，
-       * 30 秒后由必达分支自动解除标记重试，看门狗保证调度一直活着。
-       */
-      await markPlatformExhausted(task.platform)
-      await appendCampaignLog(
-        `🛑 [${task.platform}] 账号受限告警！已熔断该平台（继续猛点会加重账号处罚），其余平台继续投递直到目标达成；当前已确认投递 ${progress?.applied ?? 0}/${current!.capacityGoal!.targetJobs}。约 30 秒后自动解除标记重试。请登录官方 APP 核对账号状态`,
-        'error',
-      )
-      sendNotification(
-        '⛔ 账号受限 · 必达继续',
-        `平台 [${task.platform}] 已熔断，其余平台继续投递直到目标达成；请核对账号状态。`,
-        2,
-      )
-    } else {
-      await abortAgentCampaign('blocked')
-      await appendCampaignLog(
-        `🛑 [${task.platform}] 账号受限告警！已紧急终止全平台投递！继续点击会加重账号处罚，因此账号安全优先；人工解除账号异常后可重新启动`,
-        'error',
-      )
-      sendNotification('⛔ 账号受限告警', `平台 [${task.platform}] 检测到账号受限文案，已紧急停止全部投递！`, 2)
-    }
+    await abortAgentCampaign('blocked')
+    await appendCampaignLog(
+      `🛑 [${task.platform}] 账号受限告警！已紧急终止全平台投递！继续点击会加重账号处罚，因此账号安全优先于目标必达；人工解除账号异常后可重新启动`,
+      'error',
+    )
+    sendNotification('⛔ 账号受限告警', `平台 [${task.platform}] 检测到账号受限文案，已紧急停止全部投递！`, 2)
     sendWebhookNotification({
       title: `⛔ 账号受限告警 (${task.platform})`,
-      content: mustAchieveActive
-        ? `🛑 平台【${task.platform}】检测到账号受限或违规文案，已熔断该平台，其余平台继续投递直到目标达成。请登录官方 APP 检查账号状态！`
-        : `🛑 平台【${task.platform}】检测到账号受限或违规文案，AIbot 已紧急全量熔断并终止投递，请登录官方 APP 检查账号状态！`,
+      content: `🛑 平台【${task.platform}】检测到账号受限或违规文案，AIbot 已紧急全量熔断并终止投递，请登录官方 APP 检查账号状态！`,
       type: 'risk_warning',
       extra: { platform: task.platform, taskId: task.id },
     }).catch(() => {})
@@ -2088,6 +2065,7 @@ async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskRes
   if (result.status === 'done') {
     consecutiveNotFoundMap[task.platform] = 0
     consecutiveUnverifiedMap[task.platform] = 0
+    consecutiveExecErrorMap[task.platform] = 0
     log(MOD, 'handleTaskExecutionResult', `Successfully applied: ${task.jobTitle} @ ${task.company}`)
     // L3 结果回流：记录「哪个搜索方向投出去的」，后续 HR 回复才能按方向算真实回复率
     await recordOutcomeEvent({

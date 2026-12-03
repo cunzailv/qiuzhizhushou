@@ -310,12 +310,16 @@ describe('必达模式接线契约', () => {
     expect(read(RUNNER)).toContain('resolveMustAchieveMatchThreshold(baseMatchThreshold, mustAchieve)')
   })
 
-  it('验证码不再整体停机；账号受限仍保留安全熔断但明确说明', () => {
-    expect(service).toContain('必达模式不整体停机')
+  it('验证码整体挂起、账号受限全量熔断，安全底线凌驾于目标必达', () => {
+    // 验证码：无论是否必达，一律整体挂起等人工解除，绝不继续点击加重风控
+    expect(service).toContain("await pauseAgentCampaign('captcha')")
+    expect(service).toContain('安全底线凌驾于「目标必达」')
+    // 账号受限：无论是否必达，一律全量终止，绝不继续猛点其它平台
+    expect(service).toContain("await abortAgentCampaign('blocked')")
+    expect(service).toContain('账号安全优先于目标必达')
+    // 日限才是单平台轮转，不再是封号出口
     expect(service).toContain('await markPlatformExhausted(task.platform)')
-    // 必达模式只熔断出问题的平台，不再把整个活动 abort 成永久停机
-    expect(service).toContain('其余平台继续投递直到目标达成')
-    expect(service).toContain('await abortAgentCampaign(\'blocked\')')
+    expect(service).not.toContain('其余平台继续投递直到目标达成')
   })
 
   it('UI 默认开启必达并把承诺写清楚', () => {
