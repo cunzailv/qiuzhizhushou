@@ -1,0 +1,47 @@
+name: Release
+
+# 打 tag（如 v1.2.0）即自动打包 dist 为 zip 并发布 GitHub Release。
+# 商店上传要求 zip 解压后 manifest.json 位于根目录，故这里 cd dist 后打包 dist 内容本身。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Build extension
+        run: npm run build
+
+      - name: Package extension zip
+        run: |
+          command -v zip >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y zip)
+          cd dist
+          zip -r "../qiuzhizhushou-${GITHUB_REF_NAME#v}.zip" .
+
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-zip
+          path: qiuzhizhushou-*.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: qiuzhizhushou-*.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
