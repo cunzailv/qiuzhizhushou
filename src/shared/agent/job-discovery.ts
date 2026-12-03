@@ -195,8 +195,12 @@ export function extractSearchKeywords(
   }
 
   // 4. 简历技能 / 项目技术栈 / 画像职位名：用户没填期望职位时的主要来源
-  for (const t of collectResumeSkillKeywords(resume)) {
-    if (isUsableKeyword(t) && !COMPANY_NOISE_RE.test(t)) keywordSet.add(t)
+  //    用户已明确填写岗位名称时，不再从这里补词——简历里的 React / Vue 等跨栈词
+  //    会污染 PHP 后端用户的搜索方向，导致轮转时搜出与求职方向不符的前端岗位。
+  if (!filters?.jobTitles?.trim()) {
+    for (const t of collectResumeSkillKeywords(resume)) {
+      if (isUsableKeyword(t) && !COMPANY_NOISE_RE.test(t)) keywordSet.add(t)
+    }
   }
 
   // 所有来源（岗位名称 / 工作经历 / 简历技能）统一清掉孤立泛词：
