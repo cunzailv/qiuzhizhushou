@@ -97,15 +97,15 @@ describe('翻页决策（关键词优先轮转）', () => {
   })
 
   it('空页停止阈值按关键词数放宽，保证每个词至少搜一轮', () => {
-    expect(effectiveEmptyLimit(1)).toBe(MAX_EMPTY_ROUNDS) // max(3, 1+1)=3
-    expect(effectiveEmptyLimit(4)).toBe(5)                 // 4+1=5
-    // 内部会 +1：p.emptyRounds=3 → 计成第 4 空页 < 5 → 继续，让最后 1 个词 AI 轮到
-    const p = { ...createPagination(['php', '后端', 'AI全栈', 'AI']), emptyRounds: 3 }
+    expect(effectiveEmptyLimit(1)).toBe(MAX_EMPTY_ROUNDS) // max(6, 1+3)=6
+    expect(effectiveEmptyLimit(4)).toBe(7)                 // max(6, 4+3)=7
+    // 内部会 +1：p.emptyRounds=5 → 计成第 6 空页 < 7 → 继续，让最后 1 个词 AI 轮到
+    const p = { ...createPagination(['php', '后端', 'AI全栈', 'AI']), emptyRounds: 5 }
     expect(planNextPage(p, 0)).not.toBeNull()
-    // p.emptyRounds=4 → 计成第 5 空页 >= 5 → 停止（每个词都试过一轮）
-    expect(planNextPage({ ...p, emptyRounds: 4 }, 0)).toBeNull()
-    // 8 个词时阈值放宽到 9，不能因 3 页空就停
-    expect(effectiveEmptyLimit(8)).toBe(9)
+    // p.emptyRounds=6 → 计成第 7 空页 >= 7 → 停止（每个词都试过一轮）
+    expect(planNextPage({ ...p, emptyRounds: 6 }, 0)).toBeNull()
+    // 8 个词时阈值放宽到 11，不能因 3 页空就停
+    expect(effectiveEmptyLimit(8)).toBe(11)
   })
 
   it('本页有沟通则空页计数清零，不停止', () => {
@@ -116,6 +116,23 @@ describe('翻页决策（关键词优先轮转）', () => {
   it('达到总轮次上限即停止', () => {
     const p = { ...createPagination(['php']), round: MAX_TOTAL_ROUNDS }
     expect(planNextPage(p, 5)).toBeNull()
+  })
+
+  it('必达模式：空页超过阈值仍继续换词，不让后面的关键词永远搜不到', () => {
+    const p = { ...createPagination(['php', 'AI']), emptyRounds: effectiveEmptyLimit(2) }
+    expect(planNextPage(p, 0)).toBeNull() // 常规模式照常收敛
+    const next = planNextPage(p, 0, { mustAchieve: true })!
+    expect(next).not.toBeNull()
+    expect(next.keyword).toBe('AI')
+  })
+
+  it('必达模式：总轮次上限不叫停，轮次号回卷避免无限增长', () => {
+    const p = { ...createPagination(['php']), emptyRounds: 999, round: MAX_TOTAL_ROUNDS }
+    expect(planNextPage(p, 0)).toBeNull() // 常规模式仍受硬上限保护
+    const next = planNextPage(p, 0, { mustAchieve: true })!
+    expect(next).not.toBeNull()
+    expect(next.round).toBe(1)
+    expect(next.page).toBe(2)
   })
 })
 
@@ -149,7 +166,7 @@ describe('content 侧接线静态契约', () => {
 
   it('启动时建立/沿用游标，收尾时规划下一页并导航', () => {
     expect(content).toContain('createPagination(parseKeywords(filters.jobTitles))')
-    expect(content).toContain('const next = planNextPage(pagination, appliedThisPage)')
+    expect(content).toContain('const next = planNextPage(pagination, appliedThisPage, { mustAchieve })')
     expect(content).toContain('buildManualPageUrl(adapter.id, next.keyword, next.page, cityCode)')
     expect(content).toContain('window.location.href = nextUrl')
   })
@@ -157,7 +174,7 @@ describe('content 侧接线静态契约', () => {
   it('本页 0 岗位 / 全被筛掉也翻页（现场「没自动翻页」的直接修复）', () => {
     // 两个早退分支都必须先调用 tryAutoPaginate，否则一直在第一个词第 1 页空转
     expect(content).toContain("log(MOD, 'startApply', 'No job cards found on page')")
-    expect(content).toContain('const paged = await tryAutoPaginate(pagination, 0, mode, filters)')
+    expect(content).toContain('const paged = await tryAutoPaginate(pagination, 0, mode, filters,')
     expect(content).toContain('本页 20 个全被筛掉也是空页')
     // 翻页 helper 本身用 reportBatchProgress 上报 message（此前误用局部 report）
     expect(content).toContain('void reportBatchProgress({')
@@ -170,6 +187,12 @@ describe('content 侧接线静态契约', () => {
 
   it('停止时清翻页游标，避免重载后误续跑', () => {
     expect(content).toContain('void clearManualPagination()')
+  })
+
+  it('必达接管仍保留用户手动停止的硬边界', () => {
+    expect(content).toContain('shouldKeepCollectingOnNoSource(mustAchieve)')
+    expect(content).toContain('const takeoverNote = keepCollecting &&')
+    expect(content).toContain('if (!pagination || runStopped) return false')
   })
 
   it('设置开关在两处设置页可见', () => {

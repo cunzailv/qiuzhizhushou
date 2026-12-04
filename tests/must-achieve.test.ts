@@ -310,6 +310,21 @@ describe('必达模式接线契约', () => {
     expect(read(RUNNER)).toContain('resolveMustAchieveMatchThreshold(baseMatchThreshold, mustAchieve)')
   })
 
+  it('半自动也接同一套必达策略：放宽副本 / 采集上限 / 评分底线 / 空页不停机', () => {
+    const content = read(CONTENT)
+    const pagination = read('src/shared/agent/manual-run-pagination.ts')
+    expect(content).toContain('const mustAchieve = await readManualMustAchieve()')
+    expect(content).toContain('relaxFiltersForMustAchieve(filters, mustAchieve)')
+    expect(content).toContain('resolveCollectMaxJobs(maxScanCount, mustAchieve)')
+    expect(content).toContain('resolveMustAchieveMatchThreshold(rawThreshold, mustAchieve)')
+    expect(content).toContain('tryAutoPaginate(pagination, appliedCount, mode, filters, \'本页无可投岗位\', mustAchieve)')
+    expect(pagination).toContain('shouldKeepCollectingOnNoSource(opts.mustAchieve === true)')
+    // 安全边界：用户手动停止仍优先于必达，方向 / 跨栈硬闸门一个都不放宽
+    expect(content).toContain('if (!pagination || runStopped) return false')
+    expect(content).toContain('isCrossStackJob(job.title, filterStacks)')
+    expect(content).toContain('isJobTitleAllowed(job.title, gateDirections)')
+  })
+
   it('验证码整体挂起、账号受限全量熔断，安全底线凌驾于目标必达', () => {
     // 验证码：无论是否必达，一律整体挂起等人工解除，绝不继续点击加重风控
     expect(service).toContain("await pauseAgentCampaign('captcha')")

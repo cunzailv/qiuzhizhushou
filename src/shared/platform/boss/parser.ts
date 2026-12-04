@@ -64,13 +64,33 @@ function getSearchCardElements(): Element[] {
     )
   }
 
-  return Array.from(document.querySelectorAll(
+  const classCards = Array.from(document.querySelectorAll(
     '[class*="job-card"], [class*="jobCard"]',
   )).filter((candidate, index, candidates) => {
     return !candidates.some((parent, parentIndex) => (
       parentIndex !== index && parent.contains(candidate)
     ))
   })
+  if (classCards.length > 0) return classCards
+
+  // 兜底：BOSS 改版后卡片 class 可能不再含 job-card。
+  // 用岗位详情链接反推「只包含一个岗位」的最小卡片容器，避免整页被当成一个卡片。
+  const linkCards = Array.from(document.querySelectorAll('a[href*="job_detail"]'))
+    .map((link) => {
+      let node: Element = link
+      for (let i = 0; i < 6 && node.parentElement; i++) {
+        const parent = node.parentElement
+        if (parent.querySelectorAll('a[href*="job_detail"]').length > 1) break
+        node = parent
+      }
+      return node
+    })
+    .filter((candidate, index, candidates) => (
+      !candidates.some((other, otherIndex) => (
+        otherIndex !== index && other !== candidate && other.contains(candidate)
+      ))
+    ))
+  return linkCards
 }
 
 // BOSS Zhipin encrypts numeric fields (salary, headcount, …) with a custom

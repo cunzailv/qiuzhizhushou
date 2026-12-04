@@ -84,6 +84,18 @@ import {
   applyPushLayout,
 } from '../shared/sidebar-layout'
 import { loadSharedApplyFilters } from '../shared/agent/filter-config'
+import {
+  relaxFiltersForMustAchieve,
+  resolveCollectMaxJobs,
+  resolveMustAchieveMatchThreshold,
+  shouldKeepCollectingOnNoSource,
+} from '../shared/agent/must-achieve'
+import {
+  CAPACITY_GOAL_KEY,
+  DEFAULT_CAPACITY_GOAL,
+  isMustAchieve,
+  normalizeCapacityGoal,
+} from '../shared/agent/capacity-goal'
 import { evaluateAlignmentGate, alignmentBlockReason } from '../shared/agent/alignment-gate'
 import {
   saveManualRunSession,
@@ -96,6 +108,7 @@ import {
   createPagination,
   parseKeywords,
   planNextPage,
+  effectiveEmptyLimit,
   readManualPagination,
   saveManualPagination,
   clearManualPagination,
@@ -1410,6 +1423,16 @@ function filterJobs(jobs: JobCard[], filters: ApplyFilters): { passed: JobCard[]
   return { passed, skipped }
 }
 
+/** 读取「目标必达」开关：半自动与全自动共用同一份目标配置，不另起一套设置 */
+async function readManualMustAchieve(): Promise<boolean> {
+  try {
+    const raw = await getSetting<unknown>(CAPACITY_GOAL_KEY, DEFAULT_CAPACITY_GOAL)
+    return isMustAchieve(normalizeCapacityGoal(raw))
+  } catch {
+    return false
+  }
+}
+
 /**
  * 自动翻页决策（本页无论有没有岗位可投都会调用）。
  * 返回 true 表示已导航到下一页、调用方应立即 return（不要 endManualRun / 不释放锁）；
@@ -1423,14 +1446,27 @@ async function tryAutoPaginate(
   appliedThisPage: number,
   mode: 'batch' | 'recommend',
   filters: ApplyFilters | undefined,
+  emptyReason = '本页无可投岗位',
+  mustAchieve = false,
 ): Promise<boolean> {
   if (!pagination || runStopped) return false
-  const next = planNextPage(pagination, appliedThisPage)
+  const next = planNextPage(pagination, appliedThisPage, { mustAchieve })
   if (!next) {
-    log(MOD, 'startApply', `翻页游标收敛：已跑 ${pagination.round} 轮 / 连续空页 ${pagination.emptyRounds}，本轮停止`)
+    log(MOD, 'startApply', `翻页游标收敛：已跑 ${pagination.round} 轮 / 连续空页 ${pagination.emptyRounds}（${emptyReason}），本轮停止`)
+    // 让用户一眼看到是「没抓到卡片」还是「抓到但全被筛掉」，别只报一个「已停止」
+    const stopMsg = `连续 ${pagination.emptyRounds} 页空转（${emptyReason}），已停止。可在设置里放宽筛选或换个关键词`
+    showPanelToast(panelHost!, stopMsg, 'warning')
+    void reportBatchProgress({ status: 'idle', message: stopMsg }).catch(() => {})
     await clearManualPagination()
     return false
   }
+  const nextEmptyRounds = appliedThisPage > 0 ? 0 : pagination.emptyRounds + 1
+  // 必达接管：连续空页 / 总轮次上限都是插件可控参数，达成目标前不作为停机理由。
+  // 让用户在侧栏明确看到「为什么还在跑」，而不是误以为卡死。
+  const keepCollecting = shouldKeepCollectingOnNoSource(mustAchieve)
+  const takeoverNote = keepCollecting && nextEmptyRounds >= effectiveEmptyLimit(pagination.keywords.length)
+    ? `🎯 必达接管：已连续 ${nextEmptyRounds} 页零沟通，目标未达成前不停机，`
+    : ''
   const cityCode = parseTargetCity(currentFilters.locations)?.code ?? null
   const nextUrl = buildManualPageUrl(adapter.id, next.keyword, next.page, cityCode)
   await saveManualPagination({
@@ -1438,16 +1474,16 @@ async function tryAutoPaginate(
     keywordIndex: Math.max(0, pagination.keywords.indexOf(next.keyword)),
     page: next.page,
     round: next.round,
-    emptyRounds: appliedThisPage > 0 ? 0 : pagination.emptyRounds + 1,
+    emptyRounds: Math.min(nextEmptyRounds, 999),
     totalApplied: pagination.totalApplied + appliedThisPage,
   })
   await saveManualRunSession({ sourceUrl: nextUrl, mode, filters: filters ?? currentFilters })
   log(MOD, 'startApply', `自动翻页 → 第 ${next.round} 轮【${next.keyword}】第 ${next.page} 页：${nextUrl}`)
   void reportBatchProgress({
     status: 'scanning',
-    message: `本页无更多可投，自动换【${next.keyword}】第 ${next.page} 页继续…`,
+    message: `${takeoverNote}${emptyReason}，自动换【${next.keyword}】第 ${next.page} 页继续…`,
   }).catch(() => {})
-  if (panelHost) showPanelToast(panelHost, `换【${next.keyword}】第 ${next.page} 页继续沟通…`, 'info')
+  if (panelHost) showPanelToast(panelHost, `${takeoverNote}换【${next.keyword}】第 ${next.page} 页继续沟通…`, 'info')
   window.location.href = nextUrl
   return true
 }
@@ -1466,7 +1502,16 @@ async function startApply(
   runStopped = false
   currentMode = mode
   filters = { ...currentFilters, ...filters }
+  const mustAchieve = await readManualMustAchieve()
+  /**
+   * 必达只放宽「本轮下发副本」，不改写用户保存的筛选偏好：
+   * 活跃时间 → 不限；方向 / 技术栈 / 薪资 / 地点 / 学历 / 黑名单仍是硬约束。
+   */
+  const relaxed = relaxFiltersForMustAchieve(filters, mustAchieve)
+  filters = relaxed.filters
   currentFilters = filters
+  const takeoverNotes = [...relaxed.relaxed]
+  const announcedNotes = new Set<string>()
   lastRiskWarning = ''
   matchResults = []
 
@@ -1482,19 +1527,36 @@ async function startApply(
     scoreBypassed: r.scoreBypassed,
     prefiltered: r.prefiltered,
   }))
+
+  /** 每条接管只播报一次，后续追加的新策略再单独播报，避免刷屏 */
+  const announceTakeover = () => {
+    if (!mustAchieve || takeoverNotes.length === 0) return
+    const fresh = takeoverNotes.filter((note) => !announcedNotes.has(note))
+    if (fresh.length === 0) return
+    fresh.forEach((note) => announcedNotes.add(note))
+    const msg = `🎯 必达自动接管：${fresh.join('；')}（仅本轮生效，用户设置不变；方向/技术栈/薪资/黑名单硬约束不变）`
+    log(MOD, 'startApply', msg)
+    if (panelHost) showPanelToast(panelHost, msg, 'info')
+    void report({ status: 'scanning', message: msg })
+  }
+
+  const startMsg = takeoverNotes.length > 0
+    ? `🎯 必达接管：${takeoverNotes.join('；')}（硬约束不变），正在读取简历并扫描岗位…`
+    : '已收到启动指令，正在读取简历并扫描岗位…'
   await report({
     status: 'scanning',
     stats: { total: 0, processed: 0, matched: 0 },
     recentMatches: [],
     dailyRemaining: null,
-    message: '已收到启动指令，正在读取简历并扫描岗位…',
+    message: startMsg,
   })
 
   if (!panelHost?.isConnected) panelHost = createFloatingPanel()
+  announceTakeover()
   updatePanelContent(panelHost, {
     mode: currentMode,
     status: 'scanning',
-    message: '已收到启动指令，正在读取简历并扫描岗位…',
+    message: startMsg,
     filters, resumeMode: liepinResumeMode,
   })
 
@@ -1543,9 +1605,15 @@ async function startApply(
   }
 
   // 读取用户配置的「单次扫描数量」。<=0 表示不限制（扫描到页面无更多为止）。
+  // 必达模式下把「有限的小池子」自动放大到 50；用户设得更大或本来就不限制则保持原样。
   const maxScanCount = await getSetting<number>('maxScanCount', CONSERVATIVE_VALUES.maxScanCount)
-  const maxJobs = maxScanCount > 0 ? maxScanCount : undefined
-  log(MOD, 'startApply', `Max scan count: ${maxJobs ?? 'unlimited'}`)
+  const raisedMaxJobs = maxScanCount > 0 ? resolveCollectMaxJobs(maxScanCount, mustAchieve) : maxScanCount
+  const maxJobs = maxScanCount > 0 ? raisedMaxJobs : undefined
+  if (raisedMaxJobs > maxScanCount) {
+    takeoverNotes.push(`单页采集上限 ${maxScanCount} → ${raisedMaxJobs}`)
+    announceTakeover()
+  }
+  log(MOD, 'startApply', `Max scan count: ${maxJobs ?? 'unlimited'} (mustAchieve=${mustAchieve})`)
 
   // BOSS initially renders only a small first batch. Scroll and keep collecting
   // newly loaded cards before filtering/matching them.
@@ -1567,16 +1635,16 @@ async function startApply(
   if (allJobs.length === 0) {
     log(MOD, 'startApply', 'No job cards found on page')
     // 本页一张卡片都没有也算空页：先尝试翻页换关键词，别在第一个词上空转
-    const paged = await tryAutoPaginate(pagination, 0, mode, filters)
+    const paged = await tryAutoPaginate(pagination, 0, mode, filters, '页面未渲染出岗位卡片', mustAchieve)
     if (paged) return
     updatePanelContent(panelHost!, {
       mode: currentMode,
       status: 'idle',
-      message: '未找到岗位卡片，请确保在招聘平台搜索页或推荐页',
+      message: '连续多页未识别到岗位卡片：请确认已登录、在搜索结果页，并刷新页面重试',
       filters, resumeMode: liepinResumeMode,
     })
     isApplying = false
-    void endManualRun({ message: '未找到岗位卡片，请到搜索页或推荐页再试' })
+    void endManualRun({ message: '连续多页未识别到岗位卡片，请确认已登录且在搜索结果页' })
     logGroupEnd()
     return
   }
@@ -1592,15 +1660,15 @@ async function startApply(
   if (jobs.length === 0) {
     log(MOD, 'startApply', `All ${allJobs.length} jobs filtered out`)
     // 本页 20 个全被筛掉也是空页 → 翻到下一个关键词继续（现场「投几个就停」的直接原因）
-    const paged = await tryAutoPaginate(pagination, 0, mode, filters)
+    const paged = await tryAutoPaginate(pagination, 0, mode, filters, `抓到 ${allJobs.length} 个岗位但全被筛掉`, mustAchieve)
     if (paged) return
     updatePanelContent(panelHost!, {
       mode: currentMode,
       status: 'idle',
-      message: `找到 ${allJobs.length} 个岗位，但均不符合筛选条件`,
+      message: `抓到 ${allJobs.length} 个岗位但均不符合筛选条件（方向/技术栈/薪资/经验），可调宽后再试`,
       filters, resumeMode: liepinResumeMode,
     })
-    showPanelToast(panelHost!, '没有符合筛选条件的岗位', 'warning')
+    showPanelToast(panelHost!, `没有符合筛选条件的岗位（共抓到 ${allJobs.length} 个）`, 'warning')
     isApplying = false
     void endManualRun({ message: `找到 ${allJobs.length} 个岗位，均不符合筛选条件` })
     logGroupEnd()
@@ -1804,11 +1872,19 @@ async function startApply(
       // 若直接套用 AI 的 60 分门槛，会把几乎所有岗位判为不合格 → 一个都投不出去。
       // 因此 AI 未启用时按比例折算门槛，保证纯本地模式仍能正常推进。
       const aiMatchEnabled = await getSetting<boolean>('aiEnabled', false)
-      const effectiveThreshold = filters
+      const rawThreshold = filters
         ? (aiMatchEnabled
             ? filters.minMatchScore
             : Math.max(25, Math.round(filters.minMatchScore * 0.55)))
         : 60
+      // 必达与全自动共用同一条底线：匹配分保底 40，用户设得更高以用户为准。
+      // 简历 × 岗位对齐不随必达降级；放宽的只有配额 / 活跃时间 / 采集量 / 翻页。
+      const effectiveThreshold = resolveMustAchieveMatchThreshold(rawThreshold, mustAchieve)
+      if (mustAchieve && effectiveThreshold > rawThreshold) {
+        const note = `匹配分门槛保底 ${effectiveThreshold} 分（简历对齐不降级）`
+        if (!takeoverNotes.includes(note)) takeoverNotes.push(note)
+        announceTakeover()
+      }
       const isRecommended = filters
         ? match.score >= effectiveThreshold
         : match.isRecommended
@@ -1877,7 +1953,7 @@ async function startApply(
   // ── 自动翻页续跑 ──
   // 本页投递完、且不是用户主动停止时，若还有下一站就导航过去接着投。
   // 返回 true 表示已导航，立即 return —— 不 endManualRun / 不释放锁 / 不通知 popup 结束。
-  if (await tryAutoPaginate(pagination, appliedCount, mode, filters)) return
+  if (await tryAutoPaginate(pagination, appliedCount, mode, filters, '本页无可投岗位', mustAchieve)) return
 
   // When the UI says the run is complete, a new run must be accepted immediately.
   isApplying = false

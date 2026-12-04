@@ -9,11 +9,12 @@
  * campaign-service 的关键词轮转 / 页码游标隔离保持一致（按 平台:关键词:城市）。
  * 纯函数便于测试，chrome 存储 / 导航由调用方（content）负责。
  */
+import { shouldKeepCollectingOnNoSource } from './must-achieve'
 
 export const MANUAL_PAGINATION_KEY = 'aibot_manual_pagination'
 export const MAX_MANUAL_PAGE = 10
-/** 连续 N 页投不出任何新沟通就停，避免空转刷屏 */
-export const MAX_EMPTY_ROUNDS = 3
+/** 连续 N 页投不出任何新沟通就停，避免空转刷屏（3 太激进：页面慢/临时风控就误停，调到 6） */
+export const MAX_EMPTY_ROUNDS = 6
 /** 单次半自动连投的总页次上限，防止无限跑（用户仍可随时手动停止） */
 export const MAX_TOTAL_ROUNDS = 30
 
@@ -113,8 +114,9 @@ export function createPagination(keywords: string[]): ManualRunPagination {
  */
 export function effectiveEmptyLimit(keywordCount: number): number {
   // 第一个词是当前页（已在搜），再换 keywordCount-1 次覆盖全部词首屏。
-  // planNextPage 内部会先给空页计数 +1 再比较，所以这里 +1 才保证每个词都轮到。
-  return Math.max(MAX_EMPTY_ROUNDS, keywordCount + 1)
+  // planNextPage 内部会先给空页计数 +1 再比较，所以这里 +1 才保证每个词都轮到；
+  // 单关键词时再多给 2 轮容错（页面渲染慢 / 临时风控导致的假空页）。
+  return Math.max(MAX_EMPTY_ROUNDS, keywordCount + 3)
 }
 
 /**
@@ -129,15 +131,21 @@ export function effectiveEmptyLimit(keywordCount: number): number {
  *  - 本页有沟通成功就清零 emptyRounds，否则 +1；空页数达到「关键词个数」才停，
  *    保证每个词都至少被搜过一轮；总轮次也有硬上限。
  *
+ * 必达模式（`opts.mustAchieve`）：空页阈值和总轮次上限都是插件自己设的「可控参数」，
+ * 目标未达成前不能拿它们当停机理由——继续换词/翻页，轮次号回卷避免无限增长。
+ * 用户手动点停止由调用方的 `runStopped` 判断，必达不越过这个硬边界。
+ *
  * 返回 null 表示「应当停止」。
  */
 export function planNextPage(
   cur: ManualRunPagination,
   appliedThisPage: number,
+  opts: { mustAchieve?: boolean } = {},
 ): ManualPageTarget | null {
   const emptyRounds = appliedThisPage > 0 ? 0 : cur.emptyRounds + 1
-  if (emptyRounds >= effectiveEmptyLimit(cur.keywords.length)) return null
-  if (cur.round >= MAX_TOTAL_ROUNDS) return null
+  const keepCollecting = shouldKeepCollectingOnNoSource(opts.mustAchieve === true)
+  if (!keepCollecting && emptyRounds >= effectiveEmptyLimit(cur.keywords.length)) return null
+  if (!keepCollecting && cur.round >= MAX_TOTAL_ROUNDS) return null
 
   // 关键词优先：先在本圈内换下一个词（回绕），绕满一圈才翻到第 2 页
   let keywordIndex = cur.keywordIndex + 1
@@ -147,10 +155,13 @@ export function planNextPage(
     page = cur.page + 1
     if (page > MAX_MANUAL_PAGE) page = 1  // 全局页码封顶后循环
   }
+  let round = cur.round + 1
+  // 必达：达成前不因总轮次上限停机，但轮次号回卷，避免 storage 里数字无限增长
+  if (keepCollecting && round > MAX_TOTAL_ROUNDS) round = 1
   return {
     keyword: cur.keywords[keywordIndex],
     page,
-    round: cur.round + 1,
+    round,
   }
 }
 
