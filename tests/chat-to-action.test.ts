@@ -58,9 +58,9 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
   })
 
   describe('1. 动作注册表 (Actions Registry)', () => {
-    it('正确注册 10 大标准 Actions，符合 CopilotKit 规范', () => {
+    it('正确注册 12 大标准 Actions，符合 CopilotKit 规范', () => {
       const actions = getRegisteredActions()
-      expect(actions.length).toBe(10)
+      expect(actions.length).toBe(12)
 
       const names = actions.map((a) => a.name)
       expect(names).toContain('update_candidate_preferences')
@@ -73,6 +73,8 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
       expect(names).toContain('clear_pending_queue')
       expect(names).toContain('analyze_interviews')
       expect(names).toContain('query_plugin_settings')
+      expect(names).toContain('invoke_builtin_agent')
+      expect(names).toContain('list_capabilities')
 
       const clearAction = findAction('clear_history_data')
       expect(clearAction?.isDangerous).toBe(true)
@@ -176,6 +178,32 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
 
       const matchSafety = matchDeterministicAction('我的防封档位是什么')
       expect(matchSafety?.actionName).toBe('query_plugin_settings')
+    })
+
+    it('精准识别能力清单：你能做什么 → list_capabilities', () => {
+      const match = matchDeterministicAction('你能做什么，列出所有能力')
+      expect(match?.actionName).toBe('list_capabilities')
+
+      const match2 = matchDeterministicAction('你有哪些功能')
+      expect(match2?.actionName).toBe('list_capabilities')
+    })
+
+    it('精准识别内置智能体调度：复盘 / 跟进 / 简历诊断 / 日报', () => {
+      const matchReview = matchDeterministicAction('周复盘')
+      expect(matchReview?.actionName).toBe('invoke_builtin_agent')
+      expect(matchReview?.args.agentId).toBe('review')
+
+      const matchFollowup = matchDeterministicAction('帮我看看该跟进谁')
+      expect(matchFollowup?.actionName).toBe('invoke_builtin_agent')
+      expect(matchFollowup?.args.agentId).toBe('followup')
+
+      const matchResume = matchDeterministicAction('帮我做简历诊断')
+      expect(matchResume?.actionName).toBe('invoke_builtin_agent')
+      expect(matchResume?.args.agentId).toBe('resume_audit')
+
+      const matchDaily = matchDeterministicAction('日报')
+      expect(matchDaily?.actionName).toBe('invoke_builtin_agent')
+      expect(matchDaily?.args.agentId).toBe('daily_report')
     })
   })
 

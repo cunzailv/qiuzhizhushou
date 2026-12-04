@@ -94,6 +94,40 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   t('clear_pending_tasks', '清空待投队列，可选重新采集。', 'dangerous', { platform: s('只清某个平台'), recollect: b('是否重新采集'), confirm: CONFIRM_PROP }, ['confirm']),
   t('clear_all_applications', '清空全部投递记录（不可恢复）。', 'dangerous', { confirm: CONFIRM_PROP }, ['confirm']),
   t('run_butler_scan', '立即执行管家每日扫描（跟进建议 + 通知）。', 'dangerous', { confirm: CONFIRM_PROP }, ['confirm']),
+
+  // ───────── M3：能力清单（只读） ─────────
+  t('list_capabilities', '列出管家可调用的全部能力：数据查询、配置、内置智能体、自定义智能体、工作流，分组返回。', 'read'),
+
+  // ───────── M3：配置类补全（写入） ─────────
+  t('get_agent_role', '读取当前智能体角色预设（激进海投 / 保守精投 / 自定义）。', 'read'),
+  t('set_agent_role', '切换智能体角色预设，会批量应用匹配门槛与沟通模式参数。', 'write', { role: s('aggressive / conservative / custom') }, ['role']),
+  t('update_safety_settings', '调整防封节奏：每日上限、最小/最大延迟、单次扫描数量、沟通模式。', 'write', {
+    dailyLimit: n('每日投递上限'), minDelay: n('最小延迟毫秒'), maxDelay: n('最大延迟毫秒'), maxScanCount: n('单次扫描数量'), applyMode: s('batch / recommend'), enableAiMatch: b('是否启用 AI 评分'),
+  }),
+  t('update_ai_settings', '调整 AI 相关：启用 AI 分析、每日预算上限。', 'write', { aiEnabled: b('是否启用 AI 分析'), aiDailyBudget: n('每日 AI 调用预算上限') }),
+  t('set_prompt', '编辑某个 AI 提示词（按 key 覆盖，运行时即时生效）。', 'write', { key: s('提示词 key'), value: s('新提示词内容') }, ['key', 'value']),
+  t('reset_prompt', '恢复某个 AI 提示词为默认。', 'write', { key: s('提示词 key') }, ['key']),
+  t('list_prompts', '列出全部 AI 提示词（key、label、分类、当前值）。', 'read'),
+  t('list_skills', '列出自动化技能（沉淀的投递动作序列）。', 'read'),
+  t('set_skill_enabled', '启停某个自动化技能。', 'write', { id: s('技能 id'), enabled: b('是否启用') }, ['id', 'enabled']),
+  t('delete_skill', '删除某个自动化技能。', 'write', { id: s('技能 id') }, ['id']),
+
+  // ───────── M3：智能体目录 + 自定义智能体 ─────────
+  t('list_builtin_agents', '列出内置智能体目录（复盘/跟进/简历诊断/日报/面试分析）。', 'read'),
+  t('invoke_agent', '调用一个内置智能体执行分析，返回结果。只读分析，不会真实投递。', 'read', { agentId: s('内置智能体 id') }, ['agentId']),
+  t('list_custom_agents', '列出用户创建的自定义智能体。', 'read'),
+  t('create_custom_agent', '创建一个自定义智能体（名称 + 用途 + 系统提示词 + 允许的工具）。', 'write', {
+    name: s('智能体名称'), description: s('一句话用途'), systemPrompt: s('系统提示词，定义角色与能力'), allowedTools: arr('允许调用的工具名列表，空数组=仅只读'),
+  }, ['name', 'systemPrompt']),
+  t('delete_custom_agent', '删除一个自定义智能体。', 'write', { id: s('智能体 id') }, ['id']),
+
+  // ───────── M3：工作流 ─────────
+  t('list_workflows', '列出全部工作流。', 'read'),
+  t('create_workflow', '创建一个多步工作流（串行执行多个工具）。', 'write', {
+    name: s('工作流名称'), description: s('用途'), steps: arr('步骤数组，每步 {tool, args, label}'),
+  }, ['name', 'steps']),
+  t('run_workflow', '执行一个工作流（串行调用其步骤中的工具）。', 'write', { id: s('工作流 id') }, ['id']),
+  t('delete_workflow', '删除一个工作流。', 'write', { id: s('工作流 id') }, ['id']),
 ]
 
 const BY_NAME = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]))

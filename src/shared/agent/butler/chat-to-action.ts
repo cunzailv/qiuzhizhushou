@@ -214,6 +214,25 @@ export function matchDeterministicAction(input: string): { actionName: string; a
     }
   }
 
+  // 15. 能力清单，如 "你能做什么" / "你有哪些能力" / "帮我做什么"
+  if (/(?:你能|你可以).*(?:做什么|干什么|帮我|干嘛)|(?:有哪些|有什么).*(?:能力|功能)/.test(text)) {
+    return { actionName: 'list_capabilities', args: {} }
+  }
+
+  // 16. 调用内置智能体：复盘 / 跟进 / 简历诊断 / 日报
+  if (/(?:复盘|总结).*(?:投递|求职|一周|本周|最近)/.test(text) || /^(?:复盘|周复盘|求职复盘)$/.test(text)) {
+    return { actionName: 'invoke_builtin_agent', args: { agentId: 'review' } }
+  }
+  if (/(?:跟进|催一下|该回复).*(?:谁|哪些|投递|岗位)|(?:谁|哪些).*(?:没回|未回|需要跟进)/.test(text)) {
+    return { actionName: 'invoke_builtin_agent', args: { agentId: 'followup' } }
+  }
+  if (/(?:简历).*(?:诊断|问题|优化|检查|体检)/.test(text)) {
+    return { actionName: 'invoke_builtin_agent', args: { agentId: 'resume_audit' } }
+  }
+  if (/(?:今日|今天).*(?:日报|战报|总结)/.test(text) || /^(?:日报|战报|今日战报)$/.test(text)) {
+    return { actionName: 'invoke_builtin_agent', args: { agentId: 'daily_report' } }
+  }
+
   return null
 }
 

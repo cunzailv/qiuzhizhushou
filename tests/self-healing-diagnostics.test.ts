@@ -59,8 +59,8 @@ describe('M4 · 自愈事件归因与开发者待修清单 (Diagnostics Store)',
       expect(rows[0].goal).toBe('button_heuristic')
       expect(rows[0].result).toBe('success')
       expect(JSON.parse(rows[0].error || '{}').id).toBeTruthy()
-      // Dexie v10：新增 aiUsage 真实 token 用量表（self-healing 仍复用 auditLogs，未为其单独加版本）
-      expect(db.verno).toBe(10)
+      // Dexie v11：新增 customAgents / workflows 表（self-healing 仍复用 auditLogs，未为其单独加版本）
+      expect(db.verno).toBe(11)
     })
 
     it('1.4 success=false 时 result 记为 failed', async () => {

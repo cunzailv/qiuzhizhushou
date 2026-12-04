@@ -10,6 +10,7 @@ import { getAiUsageToday, getAiBudgetLimit } from '../../ai/ai-budget'
 import { SAFETY_PROFILE_LABELS, type SafetyProfileId } from '../../types/safety-preset'
 import { BUILTIN_MODELS, getCustomModels } from '../../ai/model-presets'
 import { DEFAULT_SETTINGS, type PluginSettings } from '../../types/settings'
+import { invokeBuiltinAgent, BUILTIN_AGENTS, type BuiltinAgentResult } from './agent-directory'
 import {
   saveIntervalConfig,
   getSavedIntervalConfig,
@@ -642,6 +643,65 @@ const queryPluginSettingsAction: ButlerAction<QueryPluginSettingsArgs> = {
   },
 }
 
+// ─── 11. 调用内置智能体（复盘 / 跟进 / 简历诊断 / 日报 / 面试分析） ───
+interface InvokeAgentArgs {
+  agentId: string
+}
+
+const invokeBuiltinAgentAction: ButlerAction<InvokeAgentArgs> = {
+  name: 'invoke_builtin_agent',
+  displayName: '调用内置智能体',
+  description: '调用内置智能体执行分析：复盘投递漏斗、跟进建议、简历诊断、日报、面试分析',
+  parameters: {
+    type: 'object',
+    required: ['agentId'],
+    properties: {
+      agentId: {
+        type: 'string',
+        enum: BUILTIN_AGENTS.map((a) => a.id),
+        description: '要调用的智能体 id',
+      },
+    },
+  },
+  handler: async (args) => {
+    const res: BuiltinAgentResult = await invokeBuiltinAgent(args.agentId)
+    if (!res.ok) return { success: false, message: res.error || '智能体执行失败' }
+    return { success: true, message: res.text, data: res.data }
+  },
+}
+
+// ─── 12. 能力清单（自述可做什么） ───
+const listCapabilitiesAction: ButlerAction<Record<string, never>> = {
+  name: 'list_capabilities',
+  displayName: '查看我的全部能力',
+  description: '列出管家能做的所有事情：数据查询、配置、内置智能体、自定义智能体、工作流',
+  parameters: {
+    type: 'object',
+    properties: {},
+  },
+  handler: async () => {
+    const agentLines = BUILTIN_AGENTS.map((a) => `  - ${a.name}：${a.capability}`).join('\n')
+    const body = `🧭 **我能为你做的事**：
+
+📊 **数据查询**：投递漏斗、面试日历、日报、简历、黑名单、错误日志、战报、平台配额、能力清单。
+
+⚙️ **配置与动作**：
+  - 平台配额 / 平台开关 / 面试事件 / 黑名单增删
+  - 智能体角色（激进海投 / 保守精投）
+  - 防封节奏（每日上限、延迟、扫描量、沟通模式）
+  - AI 模型与分析开关、提示词编辑、技能启停
+  - 启动 / 暂停 / 停止投递（危险，需确认）
+
+🤖 **内置智能体**：
+${agentLines}
+
+🧩 **自定义智能体与工作流**：可以通过对话创建专属智能体、编排多步工作流并一键执行。
+
+💡 直接对我下指令即可，例如：“复盘一下”“帮我看看该跟进谁”“你能做什么”。`
+    return { success: true, message: body }
+  },
+}
+
 // ─── 动作注册表中心 ───
 const registeredActions = new Map<string, ButlerAction<any>>([
   [updateCandidatePreferencesAction.name, updateCandidatePreferencesAction],
@@ -654,6 +714,8 @@ const registeredActions = new Map<string, ButlerAction<any>>([
   [clearPendingQueueAction.name, clearPendingQueueAction],
   [analyzeInterviewsAction.name, analyzeInterviewsAction],
   [queryPluginSettingsAction.name, queryPluginSettingsAction],
+  [invokeBuiltinAgentAction.name, invokeBuiltinAgentAction],
+  [listCapabilitiesAction.name, listCapabilitiesAction],
 ])
 
 export function getRegisteredActions(): ButlerAction[] {

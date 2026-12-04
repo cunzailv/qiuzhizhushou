@@ -65,6 +65,43 @@ export interface ErrorRecord {
   context?: string
 }
 
+/** M3 · 自定义智能体（用户通过对话创建的角色/专家） */
+export interface CustomAgent {
+  id: string
+  name: string
+  description: string
+  /** 系统提示词：定义该智能体的角色、专长与行为边界 */
+  systemPrompt: string
+  /** 允许调用的工具名白名单；空数组 = 仅只读工具 */
+  allowedTools: string[]
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** M3 · 工作流步骤：一次工具调用 */
+export interface WorkflowStep {
+  /** 工具名，须存在于能力总线 */
+  tool: string
+  /** 该工具的入参 */
+  args: Record<string, unknown>
+  /** 人类可读的步骤说明 */
+  label: string
+}
+
+/** M3 · 工作流（多步任务编排，串行执行） */
+export interface Workflow {
+  id: string
+  name: string
+  description: string
+  steps: WorkflowStep[]
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+  /** 最近一次运行结果摘要 */
+  lastRun?: { at: string; ok: boolean; summary: string }
+}
+
 export class BossZhipinDB extends Dexie {
   resumes!: Table<Resume, string>
   applications!: Table<Application, string>
@@ -82,6 +119,8 @@ export class BossZhipinDB extends Dexie {
   errors!: Table<ErrorRecord, string>
   experiences!: Table<Experience, string>
   aiUsage!: Table<AiUsageRecord, number>
+  customAgents!: Table<CustomAgent, string>
+  workflows!: Table<Workflow, string>
 
   constructor() {
     super('BossZhipinAssistant')
@@ -152,6 +191,12 @@ export class BossZhipinDB extends Dexie {
     // 成本治理：真实 token usage + traceId，支持按功能/模型归集
     this.version(10).stores({
       aiUsage: '++id, at, date, traceId, model, presetId, feature, cached',
+    })
+
+    // M3：管家全能中枢 —— 自定义智能体 + 工作流
+    this.version(11).stores({
+      customAgents: 'id, name, enabled, createdAt',
+      workflows: 'id, name, enabled, createdAt',
     })
   }
 }
