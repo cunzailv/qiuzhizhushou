@@ -43,7 +43,8 @@ export async function buildDataPackage(): Promise<DataPackage> {
         // 剥离后只保留简历元数据与结构化解析结果。
         tables[name] = rows.map((r) => {
           const rec = r as Record<string, unknown>
-          const { fileData, ...rest } = rec
+          // 下划线前缀是解构丢弃的 lint 约定：只剥离、不使用
+          const { fileData: _fileData, ...rest } = rec
           return rest
         })
       } else {

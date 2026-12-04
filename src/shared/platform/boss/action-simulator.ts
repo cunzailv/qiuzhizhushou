@@ -1,40 +1,31 @@
 // Boss 直聘专属的页面操作逻辑（已从 content/action-simulator 下沉至此）。
 // 该模块只服务于 Boss 平台，不依赖任何 content 层代码。
+//
+// 本文件已从 2503 行拆到 779 行，职责为「列表页卡片激活 / 详情面板匹配 / 翻页 /
+// 卡片收集」，其余四类职责各自独立成模块（text-match / modal-deblock /
+// apply-button / chat-actions）。拆分后大量原本属于这里的 import 已失效，
+// 下方只保留本文件真正用到的符号。
 import { randomDelay } from '../../antiBot'
-import type { JobCard, MatchResult } from '../../types/job'
+import type { JobCard } from '../../types/job'
 import type { CollectOptions } from '../types'
-import {
-  findBestSkill,
-  upsertSkill,
-  recordSkillFail,
-  buildSelectorFingerprint,
-} from '../../agent/skill-memory'
 import type { AgentSkill } from '../../agent/types'
-import { chatCompletion, checkAIConfigured } from '../../ai/api-client'
-import { reportError } from '../../db/error-report'
 // M4 诊断埋点：与本地同名的审计日志函数区分开，写入 auditLogs(source='self_healing')
 import { recordSelfHealingEvent as recordDiagnosticEvent } from '../../db/diagnostics-store'
-// 意外弹窗/遮罩脱困已拆分到 ./modal-deblock；本文件内部仍要调用，故 import 后再 re-export。
-import { dismissUnexpectedModals } from './modal-deblock'
+// 意外弹窗/遮罩脱困已拆分到 ./modal-deblock，本文件内部不再调用，纯 re-export。
 export { dismissUnexpectedModals } from './modal-deblock'
 
-// CommunicationUiSnapshot 的定义已随聊天操作一起移到 ./chat-actions，这里只做类型转出。
-
 // 文本匹配纯函数已拆分到 ./text-match。
-// 注意：这里必须「先 import 再 re-export」——只写 export { x } from './text-match'
-// 只是把名字转出去，本文件内部用不到它们，而下面大量 DOM 逻辑仍要直接调用。
+// 只 import 本文件真正调用的那几个（多 import 会触发 no-unused-vars），
+// 其余在下方纯 re-export，保证历史上从本模块导入的调用方无需改一行代码。
 import type { FuzzyMatchResult } from './text-match'
 import {
   cleanTitle,
   cleanFullText,
-  cleanCompanyName,
   isCompanyMatch,
   isTitleMatch,
   cleanCompanyNameEnhanced,
-  extractTitleTokens,
   fuzzyMultiWordMatch,
 } from './text-match'
-// 对外 API 保持不变：历史上从本模块导入这些符号的调用方无需改一行代码。
 export type { FuzzyMatchResult } from './text-match'
 export {
   cleanTitle,
@@ -78,27 +69,13 @@ export interface CandidateButtonInfo {
   element: HTMLElement
 }
 
-// 按钮识别/点击已拆分到 ./apply-button，此处 import + re-export 保持对外 API 不变
+// 按钮识别/点击已拆分到 ./apply-button。
+// 只有本文件内部真正调用的 3 个符号走 import（其余若一并 import 会触发
+// @typescript-eslint/no-unused-vars），其余全部纯 re-export，对外 API 不变。
 import {
-  isNegativeButton,
-  isPositiveApplyButton,
   findApplyButtons,
-  findConfiguredApplyButtons,
-  clickElement,
-  extractCandidateButtons,
-  findWhitelistCandidate,
-  selectButtonViaLlm,
-  rankCandidatesLocally,
-  clickApplyButtonWithResilience,
-  clickApplyButton,
   recordSelfHealingEvent,
-  BOSS_APPLY_SELECTORS,
   APPLY_SELECTOR,
-  WHITELIST_PRIMARY,
-  WHITELIST_SYNONYMS,
-  COMMUNICATIVE_KEYWORDS,
-  GREETING_INPUT_SELECTOR,
-  COMMUNICATION_DIALOG_SELECTOR,
 } from './apply-button'
 export {
   isNegativeButton,
@@ -747,22 +724,10 @@ export async function collectJobCards(
   return Array.from(jobs.values())
 }
 
-// 聊天/沟通弹窗操作已拆分到 ./chat-actions，此处 import + re-export 保持对外 API 不变
-export type { CommunicationUiSnapshot } from "./chat-actions"
-import {
-  snapshotCommunicationUi,
-  fillGreetingMessage,
-  getJobSpecificGreeting,
-  getChatContacts,
-  clickContact,
-  hasResumeSentInChat,
-  clickSendResume,
-  selectAndSendResume,
-  closeDetailPanel,
-  getLastHrMessageFromChat,
-  fillChatInputAndSend,
-  closeChatDialog,
-} from './chat-actions'
+// 聊天/沟通弹窗操作已拆分到 ./chat-actions。
+// 本文件内部不调用这些函数，因此只做纯 re-export（若同时 import 会触发
+// @typescript-eslint/no-unused-vars）。对外 API 与拆分前完全一致。
+export type { CommunicationUiSnapshot } from './chat-actions'
 export {
   snapshotCommunicationUi,
   fillGreetingMessage,

@@ -237,7 +237,9 @@ export async function planNextCycle(ctx: PlanningContext): Promise<PlannerDecisi
 /** 有界回写：只在授权 auto 且回复率低迷时保守下调本轮配额，不低于平台最低配额 */
 async function applyDecision(
   decision: PlannerDecision,
-  campaign: Campaign,
+  // 改造后配额下调走 mutateCampaign 在锁内重读最新快照，不再依赖外部传入的
+  // campaign（传入的可能是几秒前的旧快照）。保留参数以免改动调用方签名。
+  _campaign: Campaign,
 ): Promise<void> {
   const hasAuto = decision.proposals.some((p) => p.level === 'auto')
   if (!hasAuto) {

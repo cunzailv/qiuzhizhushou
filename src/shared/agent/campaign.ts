@@ -3,7 +3,6 @@
 import type { Campaign, CampaignLog } from './queue-store'
 import { isGoalAchieved, isMustAchieve } from './capacity-goal'
 import {
-  getCampaign,
   saveCampaign,
   createNewCampaign,
   appendCampaignLog,
