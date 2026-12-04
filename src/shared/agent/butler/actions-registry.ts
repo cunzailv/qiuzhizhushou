@@ -1,10 +1,15 @@
 // 标准 Action 规范与注册表 (借鉴 CopilotKit 声明式 Action 设计)
-import { saveCandidatePreferences, getSetting, setSetting } from '../../db/settings-store'
+import { saveCandidatePreferences, getSetting, setSetting, getAllSettings } from '../../db/settings-store'
 import { getDefaultResume, updateResume } from '../../db/resume-store'
 import { setSharedResumeSummary } from '../../db/shared-state'
 import { getAllApplications, getStats, clearApplications } from '../../db/application-store'
+import { getInterviewEvents, getUpcomingInterviews } from '../../db/interview-store'
 import { exportApplications } from '../../export/csv-export'
 import { addToBlacklist } from '../../db/blacklist-store'
+import { getAiUsageToday, getAiBudgetLimit } from '../../ai/ai-budget'
+import { SAFETY_PROFILE_LABELS, type SafetyProfileId } from '../../types/safety-preset'
+import { BUILTIN_MODELS, getCustomModels } from '../../ai/model-presets'
+import { DEFAULT_SETTINGS, type PluginSettings } from '../../types/settings'
 import {
   saveIntervalConfig,
   getSavedIntervalConfig,
@@ -506,6 +511,137 @@ const clearPendingQueueAction: ButlerAction<{ recollect?: boolean }> = {
   },
 }
 
+// ─── 9. 分析面试情况与复盘（面试日历 + 投递转化 + 建议） ───
+interface AnalyzeInterviewsArgs {
+  upcomingOnly?: boolean
+}
+
+const analyzeInterviewsAction: ButlerAction<AnalyzeInterviewsArgs> = {
+  name: 'analyze_interviews',
+  displayName: '分析面试情况',
+  description: '查询面试日历中的待面试与历史面试记录，结合投递转化率输出面试复盘与备考建议',
+  parameters: {
+    type: 'object',
+    properties: {
+      upcomingOnly: { type: 'boolean', description: '是否只关注即将到来的面试，默认为 false（综合分析）' },
+    },
+  },
+  handler: async (args) => {
+    const [events, upcoming, stats] = await Promise.all([
+      getInterviewEvents(),
+      getUpcomingInterviews(),
+      getStats(),
+    ])
+
+    const now = new Date()
+    const past = events
+      .filter((e) => new Date(e.interviewDate) < now)
+      .sort((a, b) => new Date(b.interviewDate).getTime() - new Date(a.interviewDate).getTime())
+    const upcomingSorted = [...upcoming].sort(
+      (a, b) => new Date(a.interviewDate).getTime() - new Date(b.interviewDate).getTime(),
+    )
+
+    const fmtDate = (iso: string) => {
+      const d = new Date(iso)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
+
+    // 待面试列表
+    const upcomingLines = upcomingSorted.slice(0, 5).map((e) => {
+      const note = e.notes ? `（备注：${e.notes}）` : ''
+      return `  - 🗓️ ${fmtDate(e.interviewDate)} ｜ 【${e.companyName}】${e.jobTitle}${e.location ? ` @ ${e.location}` : ''}${note}`
+    })
+
+    // 历史面试（最近 5 场）
+    const pastLines = past.slice(0, 5).map((e) => {
+      return `  - 【${e.companyName}】${e.jobTitle} @ ${fmtDate(e.interviewDate)}`
+    })
+
+    // 按公司聚合面试次数
+    const byCompany = new Map<string, number>()
+    events.forEach((e) => byCompany.set(e.companyName, (byCompany.get(e.companyName) || 0) + 1))
+    const topCompanies = Array.from(byCompany.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([name, cnt]) => `  - ${name}：${cnt} 场面试`)
+
+    const interviewRate = stats.total > 0 ? Math.round((stats.interview / stats.total) * 100) : 0
+
+    if (args.upcomingOnly) {
+      if (upcomingSorted.length === 0) {
+        return {
+          success: true,
+          message: `📅 你当前**没有待参加的面试**。\n\n💡 建议：继续按现有节奏投递，扩大面试漏斗；也可以对我说“分析面试情况”查看整体复盘。`,
+          data: { upcoming: 0 },
+        }
+      }
+      const body = `📅 **待面试安排**（共 ${upcomingSorted.length} 场）：\n${upcomingLines.join('\n')}\n\n💡 面试前建议：\n1. 针对每家公司提前 30 分钟研究 JD，准备“项目经历 + 量化成果”话术。\n2. 高频考点准备（见“面试答题”模块），注意自我介绍控制在 90 秒内。`
+      return { success: true, message: body, data: { upcoming: upcomingSorted.length } }
+    }
+
+    const body = `📊 **面试情况综合分析**：\n\n📅 **待面试**：${upcomingSorted.length} 场\n${upcomingSorted.length > 0 ? upcomingLines.join('\n') : '  - 暂无待面试安排'}\n\n🗂️ **历史面试**：已记录 ${past.length} 场\n${past.length > 0 ? pastLines.join('\n') : '  - 暂无历史面试记录'}\n\n🏢 **面试最多的公司**：\n${topCompanies.length > 0 ? topCompanies.join('\n') : '  - 暂无'}\n\n📈 **投递 → 面试转化率**：${interviewRate}%（${stats.interview} / ${stats.total}）\n\n💡 **管家建议**：\n1. 转化率${interviewRate >= 30 ? '表现不错，保持当前投递方向与简历关键词。' : '偏低，建议让我“分析投递”定位低回复的岗位方向，或优化简历技能匹配。'}\n2. 已邀约面试的公司要优先准备，公司/岗位会重复考察，去“面试答题”模块演练高频题。`
+
+    return {
+      success: true,
+      message: body,
+      data: { upcoming: upcomingSorted.length, past: past.length, interviewRate },
+    }
+  },
+}
+
+// ─── 10. 查询当前插件配置（只读，AI 模型 / 防封节奏 / 预算） ───
+interface QueryPluginSettingsArgs {
+  section?: 'ai' | 'safety' | 'all'
+}
+
+const queryPluginSettingsAction: ButlerAction<QueryPluginSettingsArgs> = {
+  name: 'query_plugin_settings',
+  displayName: '查询当前配置',
+  description: '只读查询当前插件运行配置：AI 模型、API 状态、防封节奏、每日预算用量等，不修改任何设置',
+  parameters: {
+    type: 'object',
+    properties: {
+      section: { type: 'string', enum: ['ai', 'safety', 'all'], description: '查询哪一部分配置，默认 all' },
+    },
+  },
+  handler: async (args) => {
+    const section = args.section || 'all'
+    const [rawSettings, customModels, used, limit] = await Promise.all([
+      getAllSettings(),
+      getCustomModels(),
+      getAiUsageToday(),
+      getAiBudgetLimit(),
+    ])
+
+    const settings = { ...DEFAULT_SETTINGS, ...rawSettings } as PluginSettings
+    const allModels = [...BUILTIN_MODELS, ...customModels]
+    const selected = allModels.find((m) => m.id === settings.modelPreset)
+    const modelLabel = selected ? `${selected.name}（${selected.provider}）` : (settings.modelPreset || '未设置')
+
+    const safetyId = (settings.safetyProfile ?? 'conservative') as SafetyProfileId
+    const safetyLabel = SAFETY_PROFILE_LABELS[safetyId] ?? safetyId
+    const aiEnabled = settings.aiEnabled !== false
+
+    const lines: string[] = []
+
+    if (section === 'ai' || section === 'all') {
+      lines.push(`🤖 **AI 模型配置**：\n- 当前模型：${modelLabel}\n- AI 分析开关：${aiEnabled ? '已启用' : '已关闭'}\n- 今日 AI 用量：${used} / ${limit} 次${used >= limit ? '（已超限，AI 已暂停）' : ''}`)
+    }
+    if (section === 'safety' || section === 'all') {
+      lines.push(`🛡️ **防封节奏**：\n- 安全档位：${safetyLabel}\n- 每日上限：${settings.dailyLimit} 次\n- 单次扫描：${settings.maxScanCount > 0 ? `${settings.maxScanCount} 个` : '不限制'}\n- 操作延迟：${settings.minDelay / 1000} ~ ${settings.maxDelay / 1000} 秒\n- 沟通模式：${settings.applyMode === 'recommend' ? 'AI 推荐确认' : '一键批量沟通'}`)
+    }
+
+    if (lines.length === 0) {
+      lines.push(`当前配置已加载，共 ${Object.keys(settings).length} 项设置。`)
+    }
+
+    const body = `⚙️ **当前插件配置**：\n\n${lines.join('\n\n')}\n\n💡 想调整配置？直接对我说，例如：“把每日上限调到 50”“期望薪资改成 20-30K”“工作时间设为 09:30-18:00”。`
+
+    return { success: true, message: body, data: { modelLabel, safetyLabel, used, limit } }
+  },
+}
+
 // ─── 动作注册表中心 ───
 const registeredActions = new Map<string, ButlerAction<any>>([
   [updateCandidatePreferencesAction.name, updateCandidatePreferencesAction],
@@ -516,6 +652,8 @@ const registeredActions = new Map<string, ButlerAction<any>>([
   [manageBlacklistAction.name, manageBlacklistAction],
   [clearHistoryDataAction.name, clearHistoryDataAction],
   [clearPendingQueueAction.name, clearPendingQueueAction],
+  [analyzeInterviewsAction.name, analyzeInterviewsAction],
+  [queryPluginSettingsAction.name, queryPluginSettingsAction],
 ])
 
 export function getRegisteredActions(): ButlerAction[] {

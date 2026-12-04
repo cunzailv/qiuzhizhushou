@@ -21,7 +21,7 @@ import {
 import { NotificationSettingsCard } from '../components/NotificationSettingsCard'
 import {
   Key, Zap, Shield, Download, AlertTriangle,
-  ChevronDown, ExternalLink, Plus, X,
+  ChevronDown, ExternalLink, Plus, X, LayoutDashboard,
 } from 'lucide-react'
 
 export default function Settings() {
@@ -568,6 +568,29 @@ export default function Settings() {
           自动化投递功能仅用于提高效率，请合理使用。建议保持每天50次以内的沟通量，避免账号被限制。
         </p>
       </div>
+
+      {/* 打开管理后台：完整功能入口 */}
+      <Card>
+        <div className="flex items-center gap-2 mb-2">
+          <LayoutDashboard className="w-4 h-4 text-primary-light" />
+          <span className="text-sm font-medium text-text-primary">管理后台</span>
+        </div>
+        <p className="text-xs text-text-muted mb-3 leading-relaxed">
+          面试日历、投递记录、简历管理、黑名单、审计中心、导出中心、智能体等完整功能都在管理后台里，点击下方按钮直达。
+        </p>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="w-full"
+          onClick={() => {
+            void chrome.runtime.sendMessage({ type: 'OPEN_OPTIONS' }).catch(() => {})
+            showToast('正在打开管理后台…', 'info')
+          }}
+        >
+          <ExternalLink className="w-3.5 h-3.5" />
+          打开管理后台
+        </Button>
+      </Card>
 
       <Toast {...toast} onClose={() => setToast({ ...toast, visible: false })} />
     </div>

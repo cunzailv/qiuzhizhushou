@@ -58,9 +58,9 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
   })
 
   describe('1. 动作注册表 (Actions Registry)', () => {
-    it('正确注册 8 大标准 Actions，符合 CopilotKit 规范', () => {
+    it('正确注册 10 大标准 Actions，符合 CopilotKit 规范', () => {
       const actions = getRegisteredActions()
-      expect(actions.length).toBe(8)
+      expect(actions.length).toBe(10)
 
       const names = actions.map((a) => a.name)
       expect(names).toContain('update_candidate_preferences')
@@ -71,6 +71,8 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
       expect(names).toContain('manage_blacklist')
       expect(names).toContain('clear_history_data')
       expect(names).toContain('clear_pending_queue')
+      expect(names).toContain('analyze_interviews')
+      expect(names).toContain('query_plugin_settings')
 
       const clearAction = findAction('clear_history_data')
       expect(clearAction?.isDangerous).toBe(true)
@@ -153,6 +155,28 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
       expect(matchClearPending?.actionName).toBe('clear_pending_queue')
       expect(matchClearPending?.args.recollect).toBe(true)
     })
+
+    it('精准提取面试分析与当前配置查询', () => {
+      const matchInterview = matchDeterministicAction('分析我的面试情况')
+      expect(matchInterview?.actionName).toBe('analyze_interviews')
+      expect(matchInterview?.args.upcomingOnly).toBe(false)
+
+      const matchUpcoming = matchDeterministicAction('接下来有哪些面试')
+      expect(matchUpcoming?.actionName).toBe('analyze_interviews')
+      expect(matchUpcoming?.args.upcomingOnly).toBe(true)
+
+      const matchReview = matchDeterministicAction('帮我面试复盘')
+      expect(matchReview?.actionName).toBe('analyze_interviews')
+
+      const matchConfig = matchDeterministicAction('查看当前配置')
+      expect(matchConfig?.actionName).toBe('query_plugin_settings')
+
+      const matchModel = matchDeterministicAction('现在用的什么模型')
+      expect(matchModel?.actionName).toBe('query_plugin_settings')
+
+      const matchSafety = matchDeterministicAction('我的防封档位是什么')
+      expect(matchSafety?.actionName).toBe('query_plugin_settings')
+    })
   })
 
   describe('3. 对话即操作调度与数据库持久化 (dispatchButlerChatMessage)', () => {
@@ -202,6 +226,20 @@ describe('对话式管家智能中控 (Chat-to-Action) 全流程测试', () => {
       expect(msg.actionResult?.success).toBe(true)
       expect(msg.content).toContain('今日投递分析')
       expect(msg.content).toContain('管家诊断与建议')
+    })
+
+    it('执行「分析面试情况」：无数据时给出友好引导，不报错', async () => {
+      const msg = await dispatchButlerChatMessage('分析我的面试情况')
+      expect(msg.actionResult?.success).toBe(true)
+      expect(msg.content).toContain('面试情况')
+    })
+
+    it('执行「查询当前配置」：输出 AI 模型与防封节奏，不修改任何设置', async () => {
+      const msg = await dispatchButlerChatMessage('查看当前配置')
+      expect(msg.actionResult?.success).toBe(true)
+      expect(msg.content).toContain('当前插件配置')
+      expect(msg.content).toContain('AI 模型配置')
+      expect(msg.content).toContain('防封节奏')
     })
 
     it('高危动作安全护栏：清空记录时拦截并返回待确认审批卡，未确认前不执行清空', async () => {

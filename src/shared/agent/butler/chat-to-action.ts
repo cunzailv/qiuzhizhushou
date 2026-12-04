@@ -186,6 +186,34 @@ export function matchDeterministicAction(input: string): { actionName: string; a
     }
   }
 
+  // 13. 分析面试情况，如 "分析面试情况" / "面试复盘" / "接下来有哪些面试" / "待面试安排"
+  if (
+    /(?:分析|复盘|看看|查一下|总结).*(?:面试)/.test(text) ||
+    /(?:面试)(?:情况|分析|复盘|安排|日历|怎么|如何)/.test(text) ||
+    /(?:接下来|即将|近期|最近|待|后面).*(?:面试|面什么)/.test(text) ||
+    /(?:有哪些|有几场|多少场).*(?:面试)/.test(text)
+  ) {
+    const upcomingOnly =
+      text.includes('接下来') || text.includes('即将') || text.includes('待') || text.includes('后面')
+    return {
+      actionName: 'analyze_interviews',
+      args: { upcomingOnly },
+    }
+  }
+
+  // 14. 查询当前配置，如 "当前配置" / "现在用的什么模型" / "防封档位是什么" / "每日上限多少"
+  if (
+    /(?:当前|现在|查看|看看|查一下).*(?:配置|设置|状态)/.test(text) ||
+    /(?:用的|用了|选的是).*(?:什么|哪个).*(?:模型|AI)/.test(text) ||
+    /(?:防封|安全).*(?:档位|档|级别|策略)/.test(text) ||
+    /(?:每日|每天).*(?:上限|额度|配额).*(?:多少|是|为|几)/.test(text)
+  ) {
+    return {
+      actionName: 'query_plugin_settings',
+      args: { section: 'all' },
+    }
+  }
+
   return null
 }
 
@@ -349,6 +377,8 @@ export async function dispatchButlerChatMessage(
 - 🛠️ *“简历加上技能 Docker、K8s”*
 - 📊 *“导出今天的投递记录为 CSV”*
 - 📈 *“查一下目前的投递漏斗与回复率”*
+- 📅 *“分析我的面试情况 / 接下来有哪些面试”*
+- ⚙️ *“查看当前配置 / 现在用的什么模型”*
 - 🚫 *“把 XX外包公司 加入黑名单”*`
 
   return {
