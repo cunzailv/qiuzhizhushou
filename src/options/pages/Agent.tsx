@@ -7,6 +7,7 @@ import { listSkills, setSkillEnabled, deleteSkill } from '../../shared/agent/ski
 import type { AgentSkill } from '../../shared/agent/types'
 import { Bot, Sparkles, MessagesSquare, Cog, Save, RotateCcw, Trash2, Power, ShieldCheck } from 'lucide-react'
 import { runAgentEvals, type EvalReport } from '../../shared/agent/agent-eval'
+import AgentDirectoryPanel from '../components/AgentDirectoryPanel'
 
 const CATEGORY_META: Record<string, { label: string; icon: React.ReactNode; desc: string }> = {
   ai: { label: 'AI 分析', icon: <Sparkles className="w-4 h-4" />, desc: '匹配评分、简历画像、JD 分析等分析类提示词' },
@@ -250,6 +251,9 @@ export default function Agent() {
           )
         })}
       </Card>
+
+      {/* 内置智能体目录 · 自定义智能体 · 工作流 */}
+      <AgentDirectoryPanel />
 
       {/* 技能管理（F3） */}
       <Card>
