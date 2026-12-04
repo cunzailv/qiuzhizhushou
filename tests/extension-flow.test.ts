@@ -681,6 +681,10 @@ describe('extension application flow', () => {
           createdAt: '2026-07-26T00:00:00.000Z',
           updatedAt: '2026-07-26T00:00:00.000Z',
         },
+        // 这几个用例验证的是「评分闸门 / 直投 / 面板开关」，与自动翻页无关。
+        // 关掉翻页让运行在单页内收敛，结果确定且快；翻页收敛阈值（连续空页上限）
+        // 由 tests/manual-run-pagination.test.ts 单独覆盖。
+        setting_manualAutoPagination: false,
       })
       await new Promise<void>((resolve, reject) => {
         const request = indexedDB.open('BossZhipinAssistant')
@@ -795,6 +799,10 @@ describe('extension application flow', () => {
           createdAt: '2026-07-26T00:00:00.000Z',
           updatedAt: '2026-07-26T00:00:00.000Z',
         },
+        // 这几个用例验证的是「评分闸门 / 直投 / 面板开关」，与自动翻页无关。
+        // 关掉翻页让运行在单页内收敛，结果确定且快；翻页收敛阈值（连续空页上限）
+        // 由 tests/manual-run-pagination.test.ts 单独覆盖。
+        setting_manualAutoPagination: false,
       })
     })
 
@@ -804,10 +812,12 @@ describe('extension application flow', () => {
         headers: { 'content-type': 'text/html; charset=utf-8' },
         body: `<!doctype html><html><body>
           <ul class="job-list-box"><li class="job-card-wrapper">
-            <a class="job-name" href="/job_detail/direct-score-bypass.html">财务会计</a>
+            <!-- 岗位名必须是开发岗：新增的「非开发岗硬闸门」会在评分之前就拦掉财务/销售/行政等，
+                 本用例要验证的是「关闭判分后直投」，不是闸门，所以换成能通过闸门的开发岗标题。 -->
+            <a class="job-name" href="/job_detail/direct-score-bypass.html">前端开发工程师</a>
             <span class="company-name">直投测试公司</span>
             <span class="salary">10K-15K</span>
-            <div class="job-detail">财务 会计 Excel</div>
+            <div class="job-detail">React 前端开发</div>
           </li></ul>
           <script>
             document.querySelector('.job-name').addEventListener('click', (event) => {
@@ -935,6 +945,10 @@ describe('extension application flow', () => {
         },
         // 面板默认 applyMode=batch，本用例验证的是推荐模式的「筛选完成」直投路径
         setting_applyMode: 'recommend',
+        // 这几个用例验证的是「评分闸门 / 直投 / 面板开关」，与自动翻页无关。
+        // 关掉翻页让运行在单页内收敛，结果确定且快；翻页收敛阈值（连续空页上限）
+        // 由 tests/manual-run-pagination.test.ts 单独覆盖。
+        setting_manualAutoPagination: false,
       })
     })
 
@@ -1037,6 +1051,10 @@ describe('extension application flow', () => {
           createdAt: '2026-07-26T00:00:00.000Z',
           updatedAt: '2026-07-26T00:00:00.000Z',
         },
+        // 这几个用例验证的是「评分闸门 / 直投 / 面板开关」，与自动翻页无关。
+        // 关掉翻页让运行在单页内收敛，结果确定且快；翻页收敛阈值（连续空页上限）
+        // 由 tests/manual-run-pagination.test.ts 单独覆盖。
+        setting_manualAutoPagination: false,
       })
     })
 
@@ -1270,6 +1288,10 @@ describe('extension application flow', () => {
           createdAt: '2026-07-26T00:00:00.000Z',
           updatedAt: '2026-07-26T00:00:00.000Z',
         },
+        // 这几个用例验证的是「评分闸门 / 直投 / 面板开关」，与自动翻页无关。
+        // 关掉翻页让运行在单页内收敛，结果确定且快；翻页收敛阈值（连续空页上限）
+        // 由 tests/manual-run-pagination.test.ts 单独覆盖。
+        setting_manualAutoPagination: false,
       })
     })
 
@@ -1293,7 +1315,7 @@ describe('extension application flow', () => {
 
     await expect.poll(async () => page.locator('#boss-assistant-panel').evaluate(
       (host) => host.shadowRoot?.textContent ?? '',
-    ), { timeout: 20_000 }).toContain('未找到岗位卡片')
+    ), { timeout: 20_000 }).toContain('未识别到岗位卡片')
     await expect.poll(
       () => popup.getByText('已连接 Boss直聘 页面，开始扫描岗位').count(),
       { timeout: 10_000 },
