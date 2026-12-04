@@ -10,14 +10,16 @@
  */
 import http from 'node:http'
 import fs from 'node:fs'
+import path from 'node:path'
 import crypto from 'node:crypto'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 import {
   configPath, loadConfig, saveConfig, baseUrl, logPath,
   tokenFromRequest, safeTokenEqual, redactToken,
   BRIDGE_NAME, BRIDGE_VERSION, PROTOCOL_VERSION,
 } from './config.mjs'
 import { FALLBACK_TOOLS, SERVER_INSTRUCTIONS, normalizeManifest } from './tools.mjs'
+import { getProjectVersion, getGitInfo, runUpdate } from './update.mjs'
 
 const COMMAND_TIMEOUT_MS = 90_000
 const RPC_TIMEOUT_MS = 65_000
@@ -37,6 +39,7 @@ export function createBridgeServer({ config: initialConfig, onListen } = {}) {
     lastHelloAt: 0,
     startedAt: new Date().toISOString(),
     stats: { rpc: 0, results: 0, errors: 0, polls: 0 },
+    updating: false,
   }
 
   function log(level, message) {
@@ -185,6 +188,8 @@ export function createBridgeServer({ config: initialConfig, onListen } = {}) {
       extensionVersion: state.manifest?.extensionVersion || null,
       toolsCount: currentTools().length,
       pendingCommands: state.queue.length,
+      updating: state.updating,
+      projectVersion: getProjectVersion(state.config.projectDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')).version,
       stats: { ...state.stats },
       configPath: configPath(),
     }
@@ -270,6 +275,17 @@ export function createBridgeServer({ config: initialConfig, onListen } = {}) {
     try {
       // ── 无需鉴权 ──
       if (pathname === '/health' && req.method === 'GET') return sendJson(res, 200, publicStatus(), req)
+
+      // 当前项目版本（供扩展设置页显示「本地版本」；仅回环端口，无敏感信息）
+      if (pathname === '/version' && req.method === 'GET') {
+        const projectDir = state.config.projectDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+        return sendJson(res, 200, {
+          ok: true,
+          ...getProjectVersion(projectDir),
+          git: getGitInfo(projectDir),
+          updating: state.updating,
+        }, req)
+      }
 
       if (pathname === '/pair' && req.method === 'POST') {
         if (state.config.pairUsed && !body.force) {
@@ -358,6 +374,31 @@ export function createBridgeServer({ config: initialConfig, onListen } = {}) {
 
       if (pathname === '/tools' && req.method === 'GET') {
         return sendJson(res, 200, { ok: true, tools: currentTools(), source: state.manifest ? 'extension' : 'fallback' }, req)
+      }
+
+      // 自更新：git pull --ff-only + npm install + npm run build（非破坏性，失败不覆盖本地文件）
+      if (pathname === '/update' && req.method === 'POST') {
+        if (state.updating) {
+          return sendJson(res, 409, { ok: false, error: '已有更新任务正在进行，请等待完成' }, req)
+        }
+        const projectDir = state.config.projectDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+        if (!fs.existsSync(path.join(projectDir, '.git'))) {
+          return sendJson(res, 400, { ok: false, error: `项目目录不是 git 仓库：${projectDir}。请确认桥接 config.json 的 projectDir。` }, req)
+        }
+        state.updating = true
+        log('info', `开始自更新：${projectDir}`)
+        try {
+          // 构建是同步阻塞的 CPU 密集任务：放到 setTimeout 让 409 并发判断先返回，
+          // 且在更新期间仍允许 token 校验等轻量请求进入事件循环。
+          const result = await new Promise((resolve) => setTimeout(() => resolve(runUpdate(projectDir, {
+            skipInstall: body.skipInstall === true,
+          })), 30))
+          log('info', `自更新${result.ok ? '完成' : '失败'}：${result.before.version} → ${result.after.version}`)
+          broadcast('update', { ok: result.ok, before: result.before.version, after: result.after.version })
+          return sendJson(res, 200, result, req)
+        } finally {
+          state.updating = false
+        }
       }
 
       if (pathname === '/events' && req.method === 'GET') {

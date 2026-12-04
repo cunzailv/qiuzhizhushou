@@ -18,6 +18,7 @@ import { getPlatformsMeta } from '../../shared/platform'
 // 求职画像 · 底线 · 自主授权 已迁至「简历管理」模块（与简历绑定，此处不再重复展示）
 import { NotificationSettingsCard } from '../../popup/components/NotificationSettingsCard'
 import { ExternalAiCard } from '../components/ExternalAiCard'
+import { UpdateCard } from '../components/UpdateCard'
 import { SiliconFlowPromoCard } from '../components/SiliconFlowPromoCard'
 import { Key, Zap, Shield, ChevronDown, ExternalLink, AlertTriangle, Globe, Plus, X, Bug, Trash2 } from 'lucide-react'
 
@@ -181,6 +182,9 @@ export default function Settings() {
         <h2 className="text-2xl font-medium text-text-primary">扩展设置</h2>
         <p className="text-sm text-text-muted mt-1">配置 AI 模型、沟通策略和通知偏好</p>
       </div>
+
+      {/* 版本更新：检查新版本 / 一键更新 */}
+      <UpdateCard onNotify={showToast} />
 
       {/* Platform */}
       <Card>

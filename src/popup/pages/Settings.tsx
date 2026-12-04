@@ -19,6 +19,7 @@ import {
 } from '../../shared/types/safety-preset'
 // 求职画像 · 底线 · 自主授权 已迁至「简历」模块（与简历绑定，此处不再重复展示）
 import { NotificationSettingsCard } from '../components/NotificationSettingsCard'
+import { UpdateCard } from '../../options/components/UpdateCard'
 import {
   Key, Zap, Shield, Download, AlertTriangle,
   ChevronDown, ExternalLink, Plus, X, LayoutDashboard,
@@ -173,6 +174,9 @@ export default function Settings() {
   return (
     <div className="p-4 space-y-4">
       <h2 className="text-lg font-medium gradient-text">设置</h2>
+
+      {/* 版本更新：检查新版本 / 一键更新 */}
+      <UpdateCard onNotify={showToast} />
 
       {/* AI Model Selection */}
       <Card>

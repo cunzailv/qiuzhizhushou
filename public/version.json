@@ -1,0 +1,21 @@
+{
+  "version": "1.3.0",
+  "releasedAt": "2026-12-04",
+  "title": "设置页一键更新 + 新版本提示",
+  "changelog": [
+    {
+      "type": "feat",
+      "text": "设置页新增「版本更新」卡片：检查更新、一键更新（需本地桥接），未配桥接时降级为复制更新命令"
+    },
+    {
+      "type": "feat",
+      "text": "后台每 12 小时静默检查新版本，发现后弹通知（同版本只提示一次）"
+    },
+    {
+      "type": "fix",
+      "text": "修复设置页更新卡片在 popup 不显示的问题：popup 与管理后台两个设置页都已接入"
+    }
+  ],
+  "updateCommand": "git pull && npm install && npm run build",
+  "repository": "https://github.com/cunzailv/qiuzhizhushou"
+}

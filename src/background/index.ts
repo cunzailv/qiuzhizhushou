@@ -70,6 +70,9 @@ import {
   MSG_EXTERNAL_AI_RPC, MSG_EXTERNAL_AI_STATUS, MSG_EXTERNAL_AI_CONTROL,
   BUTLER_EXEC_TOOL_MSG,
 } from '../shared/bridge/types'
+import {
+  checkForUpdate, getNotifiedVersion, setNotifiedVersion,
+} from '../shared/update/version-check'
 
 const MOD = 'Background'
 const APPLY_TICK_ALARM = 'apply-tick'
@@ -157,6 +160,9 @@ chrome.runtime.onInstalled.addListener(() => {
   // 外部 AI 桥接：保活检查（offscreen 页面被浏览器回收时自动重建）
   chrome.alarms.create('external-ai-keepalive', { periodInMinutes: 1 })
 
+  // 新版本检查：每 12 小时静默查一次，发现新版本弹一次通知（同版本不重复）
+  chrome.alarms.create('update-check', { periodInMinutes: 720, delayInMinutes: 3 })
+
   void getExternalAiConfig().then((cfg) => {
     if (cfg.enabled) return ensureOffscreenDocument()
   }).catch(() => {})
@@ -176,7 +182,7 @@ chrome.runtime.onInstalled.addListener(() => {
     if (updated) log(MOD, 'installed', `Default model migrated to ${updated}`)
   }).catch(() => {})
 
-  log(MOD, 'installed', 'Alarms created: daily-reset, interview-check, butler-daily, butler-daily-report-check, external-ai-keepalive')
+  log(MOD, 'installed', 'Alarms created: daily-reset, interview-check, butler-daily, butler-daily-report-check, external-ai-keepalive, update-check')
 })
 
 // 浏览器启动（Service Worker 首次被唤醒）时恢复桥接长连接
@@ -198,6 +204,26 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === 'external-ai-keepalive') {
     const cfg = await getExternalAiConfig().catch(() => null)
     if (cfg?.enabled) await ensureOffscreenDocument()
+    return
+  }
+
+  if (alarm.name === 'update-check') {
+    try {
+      const check = await checkForUpdate(true)
+      if (check.hasUpdate && check.latest && check.latest !== await getNotifiedVersion()) {
+        chrome.notifications.create('update-available', {
+          type: 'basic',
+          iconUrl: 'icons/icon128.png',
+          title: '智能求职助手 · 发现新版本',
+          message: `当前 v${check.current}，最新 v${check.latest}。打开扩展设置 → 版本更新 即可一键更新。`,
+          priority: 1,
+        })
+        await setNotifiedVersion(check.latest)
+        log(MOD, 'update-check', `New version available: ${check.current} -> ${check.latest}`)
+      }
+    } catch (err) {
+      log(MOD, 'update-check', `check failed: ${String(err)}`)
+    }
     return
   }
 

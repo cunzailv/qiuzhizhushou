@@ -21,6 +21,7 @@ import {
 } from '../src/config.mjs'
 import { generateIntegrations, formatIntegrationReport } from '../src/integrations.mjs'
 import { runDoctor, formatDoctor } from '../src/doctor.mjs'
+import { runUpdate, formatUpdateReport } from '../src/update.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PROJECT_DIR = path.resolve(HERE, '..', '..')
@@ -33,7 +34,7 @@ function parseArgs(argv) {
     const arg = argv[i]
     if (!arg.startsWith('--')) { out._.push(arg); continue }
     const [key, inline] = arg.slice(2).split('=')
-    if (['skip-build', 'skip-clients', 'no-start', 'force', 'rebuild', 'offline', 'quiet', 'json'].includes(key)) {
+    if (['skip-build', 'skip-clients', 'skip-install', 'no-start', 'force', 'rebuild', 'offline', 'quiet', 'json'].includes(key)) {
       out[key] = true
     } else {
       out[key] = inline ?? argv[++i]
@@ -220,6 +221,16 @@ async function main() {
       process.exitCode = result.passed === result.total ? 0 : 1
       break
     }
+    case 'update': {
+      printBanner()
+      const { config } = loadConfig()
+      const projectDir = config.projectDir || PROJECT_DIR
+      process.stdout.write('→ 自更新（git pull --ff-only + npm install + npm run build，不覆盖本地改动）…\n')
+      const result = runUpdate(projectDir, { skipInstall: args['skip-install'] })
+      process.stdout.write(formatUpdateReport(result) + '\n')
+      process.exitCode = result.ok ? 0 : 1
+      break
+    }
     case 'integrations': {
       const { config } = loadConfig()
       const report = generateIntegrations({
@@ -267,13 +278,14 @@ async function main() {
         '  restart         重启',
         '  status          查看服务状态',
         '  doctor          逐项体检并给出修复建议',
+        '  update          自更新：git pull --ff-only + 构建扩展（非破坏性，需手动重载扩展）',
         '  integrations    重新生成 Claude Code / Codex / Cursor / 小龙虾 的 MCP 配置',
         '  token [reset]   查看或重置访问令牌',
         '  pair-reset      允许扩展重新配对',
         '  config          查看配置（令牌脱敏）',
         '  mcp             以 stdio 运行 MCP Server（一般由客户端自动拉起）',
         '',
-        '常用选项：--home <目录>  --config <文件>  --port <端口>  --force  --skip-build  --skip-clients  --no-start  --rebuild',
+        '常用选项：--home <目录>  --config <文件>  --port <端口>  --force  --skip-build  --skip-clients  --skip-install  --no-start  --rebuild',
         '',
       ].join('\n'))
   }

@@ -120,6 +120,36 @@ check('两条命令都被扩展消费', seen.length === 2, `seen=${seen.length}`
 const unknown = await post('/mcp', { jsonrpc: '2.0', id: 4, method: 'no/such/method' })
 check('未知 MCP 方法返回 -32601', unknown.body?.error?.code === -32601)
 
+// ── 自更新端点 ──
+const versionInfo = await get('/version')
+check('GET /version 无需鉴权并返回项目版本', versionInfo.status === 200 && versionInfo.body.ok === true && typeof versionInfo.body.version === 'string', JSON.stringify(versionInfo.body))
+check('/version 暴露 git 状态与 updating 标志', versionInfo.body.updating === false && versionInfo.body.git && 'dirty' in versionInfo.body.git)
+
+const updateNoToken = await post('/update', {}, { 'Content-Type': 'application/json' })
+check('POST /update 无 token 返回 401', updateNoToken.status === 401)
+
+// 用一个指向非 git 目录的临时 config 起第二个 server，验证 /update 拒绝非 git 仓库
+const TMP2 = fs.mkdtempSync(path.join(os.tmpdir(), 'qzzs-nogit-'))
+const port2 = await freePort()
+const CONFIG2 = path.join(TMP2, 'bridge.json')
+fs.writeFileSync(CONFIG2, JSON.stringify({
+  version: 1, host: '127.0.0.1', port: port2,
+  token: 'test-token-abcdef0123456789abcdef01234567',
+  pairUsed: true, createdAt: new Date().toISOString(), projectDir: TMP2,
+}) + '\n')
+process.env.QZZS_BRIDGE_CONFIG = CONFIG2
+const { createBridgeServer: create2 } = await import(pathToFileURL(path.join(PROJECT, 'bridge', 'src', 'server.mjs')).href + '?nogit')
+const bridge2 = create2()
+await bridge2.start()
+const url2 = `http://127.0.0.1:${port2}`
+const auth2 = { Authorization: `Bearer ${bridge2.config.token}`, 'Content-Type': 'application/json' }
+const updateNoGit = await fetch(url2 + '/update', { method: 'POST', headers: auth2, body: '{}' })
+const updateNoGitBody = await updateNoGit.json()
+check('POST /update 非 git 目录返回 400 且不动文件', updateNoGit.status === 400 && /git 仓库/.test(updateNoGitBody.error || ''), JSON.stringify(updateNoGitBody))
+await bridge2.close()
+process.env.QZZS_BRIDGE_CONFIG = CONFIG
+try { fs.rmSync(TMP2, { recursive: true, force: true }) } catch { /* ignore */ }
+
 running = false
 await extLoop.catch(() => {})
 await bridge.close()
