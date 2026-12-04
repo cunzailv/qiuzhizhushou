@@ -286,8 +286,8 @@ const HOUR = 60 * 60_000
 function capacityContext(over: Record<string, unknown> = {}) {
   return {
     goal: { enabled: true, hours: 2, targetJobs: 80 },
-    now: new Date('2026-11-07T19:15:00+08:00').getTime(),
-    startedAt: new Date('2026-11-07T19:15:00+08:00').getTime(),
+    now: new Date(2026, 10, 7, 19, 15).getTime(),
+    startedAt: new Date(2026, 10, 7, 19, 15).getTime(),
     applied: 21,
     totalQuota: 80,
     baseIntervalMs: 30_000,
@@ -297,10 +297,13 @@ function capacityContext(over: Record<string, unknown> = {}) {
   }
 }
 
+// 投递时间窗按「运行机器的本地时间」判断（isWithinWindow 用 getHours），
+// 因此这里必须用本地时间构造日期，不能在字符串里写死 +08:00：
+// CI runner 是 UTC，写死 +08:00 会让 21:15 被解析成 UTC 13:15 而误落进窗口。
 describe('目标产能 × 工作时段 · 有效工时', () => {
   it('countUsableMinutesUntil：21:15 之后设 2 小时目标，实际 0 分钟可投', () => {
     const relaxed = [{ startHour: 9, startMin: 0, endHour: 21, endMin: 0 }]
-    const at2115 = new Date('2026-11-07T21:15:00+08:00')
+    const at2115 = new Date(2026, 10, 7, 21, 15)
     expect(countUsableMinutesUntil(relaxed, at2115, 2 * HOUR)).toBe(0)
     expect(countUsableMinutesUntil([], at2115, 2 * HOUR)).toBe(120)
     expect(countUsableMinutesUntil(DEFAULT_WINDOWS, at2115, 2 * HOUR)).toBe(0)
@@ -308,7 +311,7 @@ describe('目标产能 × 工作时段 · 有效工时', () => {
 
   it('19:15 设 2 小时目标，只有 106 分钟落在 09:00-21:00 内（21:00 那一分钟含端点）', () => {
     const relaxed = [{ startHour: 9, startMin: 0, endHour: 21, endMin: 0 }]
-    const at1915 = new Date('2026-11-07T19:15:00+08:00')
+    const at1915 = new Date(2026, 10, 7, 19, 15)
     expect(countUsableMinutesUntil(relaxed, at1915, 2 * HOUR)).toBe(106)
     expect(countUsableMinutesUntil(relaxed, at1915, 2 * HOUR)).toBeLessThan(120)
   })
