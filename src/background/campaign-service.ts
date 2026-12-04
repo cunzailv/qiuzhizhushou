@@ -48,6 +48,10 @@ import {
   planAutomationHalt,
 } from '../shared/agent/user-intent'
 import {
+  readSafetyLockout, engageSafetyLockout, canStartAutomation, describeLockout,
+  releaseSafetyLockout as clearSafetyLockout,
+} from '../shared/agent/safety-lockout'
+import {
   startCampaign as startAgentCampaign,
   pauseCampaign as pauseAgentCampaign,
   resumeCampaign as resumeAgentCampaign,
@@ -142,6 +146,24 @@ import { log, logWarn, logError } from '../shared/utils/logger'
 const MOD = 'CampaignService'
 const ALARM_APPLY_TICK = 'apply-tick'
 
+// ── 调度状态持久化的异常留痕 ─────────────────────────────────────────
+// 下面这些 setSearchPageCursor / markKeywordInvalid / markPausedAt 等小标记，
+// 过去失败时一律静默。它们的共同点是「写不进去 → 行为退化成用户没预期的样子」：
+//   · 游标写失败 → 每轮都从第一页重扫，采集看起来像卡住
+//   · 无效词标记写失败 → 好词被永久拉黑，岗位池越来越小
+//   · 必达暂停标记写失败 → 看门狗反复复活同一批任务
+// 全部保留原有降级行为（绝不改成抛错中断流水线），只是补一条留痕，
+// 让「为什么行为和配置不符」在诊断中心里查得到。
+function notePersistError(op: string, err: unknown): void {
+  void recordError({
+    source: 'campaign.persist',
+    message: `调度状态持久化失败：${op}`,
+    stack: err instanceof Error ? err.stack : undefined,
+    context: err instanceof Error ? err.message : String(err),
+    dedupeWindowMs: 5 * 60_000,
+  }).catch(() => undefined)
+}
+
 const PLATFORM_NAMES: Record<PlatformId, string> = {
   boss: 'Boss直聘',
   liepin: '猎聘',
@@ -217,8 +239,9 @@ export async function setSearchPageCursor(pageKey: string, page: number): Promis
     const map = (res?.[SEARCH_PAGE_CURSOR_KEY] || {}) as Record<string, PageCursorEntry>
     map[pageKey] = { page, at: Date.now() }
     await chrome.storage.local.set({ [SEARCH_PAGE_CURSOR_KEY]: map })
-  } catch {
-    // 持久化失败时退化为本轮内存行为，不影响采集
+  } catch (err) {
+    // 持久化失败时退化为本轮内存行为，不影响采集；但会导致每轮从第一页重扫
+    notePersistError('setSearchPageCursor', err)
   }
 }
 
@@ -262,8 +285,9 @@ async function reportAiDegradeIfAny(): Promise<void> {
       `⚠️ AI 调用失败（${reason}）｜模型：${mark.model || '未知'}｜${mark.message}。当前已降级为本地规则评分与话术，请到设置页点「测试连接」排查`,
       'warn',
     )
-  } catch {
-    // 读取失败不影响主流程
+  } catch (err) {
+    // 读取失败不影响主流程；留痕以便排查「AI 明明挂了但日志里没有告警」
+    notePersistError('reportAiFailure', err)
   }
 }
 
@@ -303,8 +327,9 @@ async function markKeywordInvalid(keyword: string): Promise<void> {
     const map = await loadInvalidKeywords()
     map[keyword] = Date.now()
     await chrome.storage.local.set({ [INVALID_KEYWORDS_KEY]: map })
-  } catch {
-    // 持久化失败不影响本轮
+  } catch (err) {
+    // 持久化失败不影响本轮；但该词会在每轮被重复尝试，浪费采集配额
+    notePersistError('markKeywordInvalid', err)
   }
 }
 
@@ -316,8 +341,9 @@ async function markKeywordInvalid(keyword: string): Promise<void> {
 async function clearInvalidKeywords(): Promise<void> {
   try {
     await chrome.storage.local.remove(INVALID_KEYWORDS_KEY)
-  } catch {
+  } catch (err) {
     // 清不掉最多下一轮仍读到旧标记，采集层会把它们当作可用词处理
+    notePersistError('clearInvalidKeywords', err)
   }
 }
 
@@ -462,8 +488,9 @@ async function readWindowSleepLogAt(): Promise<number> {
 async function markWindowSleepLogAt(at: number): Promise<void> {
   try {
     await chrome.storage.local.set({ [WINDOW_SLEEP_LOG_KEY]: at })
-  } catch {
+  } catch (err) {
     // 去重标记写不进去最多多打一条日志，不影响业务
+    notePersistError('markWindowSleepLogAt', err)
   }
 }
 /** 上次输出“休息中”日志的时间；5 分钟切片轮询时不重复刷屏 */
@@ -549,16 +576,18 @@ async function readPausedAt(): Promise<number> {
 async function markPausedAt(at: number): Promise<void> {
   try {
     await chrome.storage.local.set({ [MUST_ACHIEVE_PAUSED_AT_KEY]: at })
-  } catch {
+  } catch (err) {
     // 写不进去时按「历史脏数据」处理：看门狗会立即复活，不会把目标卡死
+    notePersistError('markPausedAt', err)
   }
 }
 
 async function clearPausedAt(): Promise<void> {
   try {
     await chrome.storage.local.remove(MUST_ACHIEVE_PAUSED_AT_KEY)
-  } catch {
+  } catch (err) {
     // 同上，无副作用
+    notePersistError('clearPausedAt', err)
   }
 }
 
@@ -575,8 +604,9 @@ async function readExhaustedResetAt(): Promise<number> {
 async function markExhaustedResetAt(at: number): Promise<void> {
   try {
     await chrome.storage.local.set({ [MUST_ACHIEVE_EXHAUSTED_KEY]: at })
-  } catch {
+  } catch (err) {
     // 写不进去最多多等一轮，不影响业务
+    notePersistError('markExhaustedResetAt', err)
   }
 }
 
@@ -658,6 +688,20 @@ async function applyMustAchieveTakeover(
  * 返回 true 表示调用方必须立刻 return。
  */
 let lastHaltLogAt = 0
+
+/**
+ * 安全熔断闸：账号被封 / 验证码触发后上锁，任何启动/恢复都必须先过这一关。
+ * 返回 true 表示「已上锁、已拒绝」，调用方直接 return。
+ */
+async function refuseIfSafetyLockout(action: string): Promise<boolean> {
+  const lockout = await readSafetyLockout()
+  if (canStartAutomation(lockout)) return false
+  const reason = describeLockout(lockout)
+  logWarn(MOD, 'safety-lockout', `${action} refused: ${reason}`)
+  await appendCampaignLog(`🛑 ${action} 被安全熔断拦截：${reason}`, 'error')
+  sendNotification('⛔ AIbot 已被安全熔断锁定', reason, 2)
+  return true
+}
 
 export async function haltAutomationIfUserStopped(): Promise<boolean> {
   if (!(await readUserStopped())) return false
@@ -914,6 +958,8 @@ export async function runCampaignTick(): Promise<void> {
   // 停机意图优先于一切状态：只要用户关过 AIbot，不管 campaign 是不是残留 running、
   // 也不管这条 tick 是被哪个 alarm / 网页事件唤醒的，一律拦下并拆掉调度根。
   if (await haltAutomationIfUserStopped()) return
+  // 安全熔断：账号被封 / 验证码后即使还有残留 alarm 或 in-flight 回执，也绝不推进。
+  if (await refuseIfSafetyLockout('投递 tick')) return
   if (isTicking) return
   isTicking = true
 
@@ -1469,10 +1515,14 @@ export async function runCampaignTick(): Promise<void> {
           if (count > 0) {
             appendCampaignLog(`⚡ 后台异步预取：已完成下 ${count} 个岗位的 AI 评分与话术生成`, 'info')
           }
-        }).catch(() => {})
+        }).catch((err) => {
+          // 预取是加速手段，失败不影响主链路；但连续失败意味着 AI 侧有问题，留痕
+          notePersistError('prefetchNextTasksAI', err)
+        })
       }
-    } catch {
-      // 忽略预取失败
+    } catch (err) {
+      // 忽略预取失败（读不到默认简历属正常情况）
+      notePersistError('prefetch bootstrap', err)
     }
 
     // 8. 待投队列全自主搜寻采集中枢：当待投任务 < 5 时，后台静默自动启动补仓
@@ -1991,6 +2041,11 @@ async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskRes
   // 只会加重风控、加速封号。无论是否必达模式，一律全量停机等人工解除。
   if (result.riskDetected === 'captcha') {
     logWarn(MOD, 'handleTaskExecutionResult', `Captcha detected on ${task.platform}!`)
+    // 验证码同样上熔断锁：即使面板点「已解验证码，继续」也不会自动放人，
+    // 必须走「设置 → 安全熔断」显式解除，杜绝没解验证码就被看门狗拉回来猛点。
+    await engageSafetyLockout('captcha', task.platform)
+    try { await chrome.alarms.clear(ALARM_APPLY_TICK) } catch { /* 预期内异常 */ }
+    if (scheduledTimer) { clearTimeout(scheduledTimer); scheduledTimer = null }
     await updateTaskResult(task.id, {
       status: 'paused',
       failReason: '命中验证码，等待人工解除',
@@ -2015,6 +2070,11 @@ async function handleTaskExecutionResult(task: ApplyTask, result: ExecuteTaskRes
   // 无论是否必达模式，一律全量终止，绝不继续猛点。
   if (result.riskDetected === 'block') {
     logError(MOD, 'handleTaskExecutionResult', `Account block risk detected on ${task.platform}! Aborting.`)
+    // 上安全熔断锁：封禁是不可逆安全事件，必须用户显式确认账号恢复才能解锁。
+    // 仅靠 campaign.status='aborted' 挡不住 resume / 外部 RPC / 重载自愈把投递拉回来。
+    await engageSafetyLockout('blocked', task.platform)
+    try { await chrome.alarms.clear(ALARM_APPLY_TICK) } catch { /* 预期内异常 */ }
+    if (scheduledTimer) { clearTimeout(scheduledTimer); scheduledTimer = null }
     await updateTaskResult(task.id, {
       status: 'failed',
       failReason: '账号异常/被风控封禁',
@@ -2239,6 +2299,8 @@ export const campaignService = {
     enabledPlatforms?: PlatformId[],
     windows?: TimeWindow[],
   ) => {
+    // 安全熔断优先：账号被封后不允许「开始投递」绕过，必须先显式解除熔断。
+    if (await refuseIfSafetyLockout('开始投递')) throw new Error(describeLockout(await readSafetyLockout()))
     // 用户主动点「开始投递」= 明确解除上一次的关闭意图，看门狗重新生效。
     await setUserStopped(false)
     const cmp = await startAgentCampaign(customQuotas, enabledPlatforms, windows)
@@ -2333,6 +2395,8 @@ export const campaignService = {
     return cmp
   },
   resume: async () => {
+    // 安全熔断优先：账号被封 / 验证码挂起后，「恢复执行」也不得绕过。
+    if (await refuseIfSafetyLockout('恢复投递')) throw new Error(describeLockout(await readSafetyLockout()))
     // 用户主动恢复 = 解除关闭意图，重新挂上周期看门狗
     await setUserStopped(false)
     const cmp = await resumeAgentCampaign()
@@ -2474,8 +2538,9 @@ export const campaignService = {
   },
   triggerAutoCollect: async () => {
     // 无 campaign 时本函数会直接 startAgentCampaign() 造出一个 running 活动并派采集，
-    // 停机期间必须挡住，否则外部指令 / 旧客户端一调就「自己开跑」。
+    // 停机/熔断期间必须挡住，否则外部指令 / 旧客户端一调就「自己开跑」。
     if (await readUserStopped()) return false
+    if (await refuseIfSafetyLockout('自动采集')) return false
     let cmp = await getCampaign()
     if (!cmp) {
       // 尚未创建活动时，先初始化一个处于 paused 状态的活动用于承载待投队列
@@ -2520,6 +2585,13 @@ export const campaignService = {
     const cmp = await getCampaign()
     if (!cmp) return null
     return aggregateCampaignStats(cmp)
+  },
+  /** 读取安全熔断状态（设置页展示用） */
+  getSafetyLockout: async () => readSafetyLockout(),
+  /** 用户显式确认账号已恢复后手动解锁；解锁后不会自动重启投递，需另行点「开始投递」 */
+  releaseSafetyLockout: async () => {
+    await clearSafetyLockout()
+    await appendCampaignLog('🔓 安全熔断已由用户手动解除。请确认账号状态正常后再点「开始投递」', 'warn')
   },
   tick: runCampaignTick,
 }

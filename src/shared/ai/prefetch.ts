@@ -1,6 +1,6 @@
 // 任务队列 AI 产出预取模块（筛岗 + 话术异步预取与队列缓存）
 
-import { getCampaign, saveCampaign } from '../agent/queue-store'
+import { getCampaign, saveCampaign, mutateCampaign } from '../agent/queue-store'
 import { matchResumeToJob } from './remote-matcher'
 import { generateJobGreeting } from './greeting'
 import type { Resume } from '../types/resume'
@@ -28,7 +28,9 @@ export async function prefetchNextTasksAI(resume: Resume, limit = 3): Promise<nu
 
     if (candidates.length === 0) return 0
 
-    let prefetchedCount = 0
+    // AI 调用在锁外进行（耗时数秒，不能阻塞认领/配额写入），
+    // 只收集结果，写回时在锁内按 taskId 合并到最新快照，避免旧快照整份覆盖丢数据。
+    const results = new Map<string, { matchScore?: number; matchReason?: string; greeting?: string }>()
 
     for (const task of candidates) {
       const adapter = getPlatformById(task.platform)
@@ -53,6 +55,8 @@ export async function prefetchNextTasksAI(resume: Resume, limit = 3): Promise<nu
         publishedAt: '',
       }
 
+      const patch: { matchScore?: number; matchReason?: string; greeting?: string } = {}
+
       // 1. 如果尚未评分，进行 AI 匹配评分
       let matchResult: {
         score: number
@@ -71,13 +75,13 @@ export async function prefetchNextTasksAI(resume: Resume, limit = 3): Promise<nu
       if (task.matchScore === undefined) {
         try {
           const match = await matchResumeToJob(resume, mockJob)
-          task.matchScore = match.score
-          task.matchReason = match.recommendation
+          patch.matchScore = match.score
+          patch.matchReason = match.recommendation
           matchResult = match
         } catch (e) {
           logWarn(MOD, 'prefetchNextTasksAI', `Score failed for ${task.id}: ${e}`)
-          task.matchScore = 65
-          task.matchReason = '预评网络波动默认放行'
+          patch.matchScore = 65
+          patch.matchReason = '预评网络波动默认放行'
         }
       }
 
@@ -85,20 +89,40 @@ export async function prefetchNextTasksAI(resume: Resume, limit = 3): Promise<nu
       if (!task.greeting) {
         try {
           const greetingRes = await generateJobGreeting(resume, mockJob, matchResult as any, adapter)
-          task.greeting = greetingRes.text
-          task.aiCostTokens = (task.aiCostTokens || 0) + greetingRes.tokens
+          patch.greeting = greetingRes.text
         } catch (e) {
           logWarn(MOD, 'prefetchNextTasksAI', `Greeting failed for ${task.id}: ${e}`)
           const candidateName = resume.structuredData?.name || '求职者'
-          task.greeting = adapter.getJobSpecificGreeting(candidateName, mockJob, matchResult as any)
+          patch.greeting = adapter.getJobSpecificGreeting(candidateName, mockJob, matchResult as any)
         }
       }
 
-      prefetchedCount++
+      results.set(task.id, patch)
     }
 
+    if (results.size === 0) return 0
+
+    // 写回：锁内重读最新快照，按 taskId 合并本次 AI 产出，
+    // 不覆盖这期间 tick 写入的认领状态 / 配额 / 日志（修复丢失更新）。
+    const prefetchedCount = await mutateCampaign(async (latest) => {
+      if (!latest) return 0
+      let merged = 0
+      for (const [taskId, patch] of results) {
+        const target = latest.tasks.find((t) => t.id === taskId)
+        if (!target) continue
+        // 只补 AI 产出字段，不动 status / attempts / leaseUntil 等调度状态
+        if (patch.matchScore !== undefined && target.matchScore === undefined) {
+          target.matchScore = patch.matchScore
+          target.matchReason = patch.matchReason
+        }
+        if (patch.greeting && !target.greeting) target.greeting = patch.greeting
+        merged++
+      }
+      if (merged > 0) await saveCampaign(latest)
+      return merged
+    })
+
     if (prefetchedCount > 0) {
-      await saveCampaign(campaign)
       log(MOD, 'prefetchNextTasksAI', `Prefetched AI results for ${prefetchedCount} tasks`)
     }
 

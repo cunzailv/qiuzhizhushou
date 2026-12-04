@@ -1,4 +1,5 @@
 import { db } from './index'
+import { reportErrorAsync } from './error-report'
 import type { CandidateProfilePreferences } from '../types/candidate-profile'
 import { DEFAULT_CANDIDATE_PREFERENCES } from '../types/candidate-profile'
 import { DEFAULT_SAFETY_PROFILE, type SafetyProfileId } from '../types/safety-preset'
@@ -22,6 +23,25 @@ function hasChromeStorage(): boolean {
   }
 }
 
+// ── 设置读写的异常留痕 ───────────────────────────────────────────────
+// 过去这些 catch 全是空的，导致「改了设置没生效」这类问题完全无从排查：
+// chrome.storage.local 是权威源，它一旦读写失败，扩展会静默地拿默认值继续跑，
+// 用户看到的就是「配置丢了 / 改了没用」，而诊断中心里一条记录都没有。
+// 这里统一留痕；去重窗口取 5 分钟，因为 getSetting 在主链路上调用极频繁，
+// 不去重会把真正的异常淹没在同一条噪音里。
+const SETTINGS_ERROR_DEDUPE_MS = 5 * 60_000
+
+/** 记录一次设置存储异常（永不影响主链路，绝不抛错） */
+function noteSettingsError(op: 'read' | 'write' | 'migrate', key: string, err: unknown): void {
+  reportErrorAsync({
+    source: 'settings-store',
+    message: `设置${op === 'read' ? '读取' : op === 'write' ? '写入' : '迁移'}失败：${key}`,
+    stack: err instanceof Error ? err.stack : undefined,
+    context: JSON.stringify({ op, key, reason: err instanceof Error ? err.message : String(err) }),
+    dedupeWindowMs: SETTINGS_ERROR_DEDUPE_MS,
+  })
+}
+
 export async function getSetting<T>(key: string, defaultValue: T): Promise<T> {
   // 1) 优先读 chrome.storage.local（popup / options / content / background 一致）
   if (hasChromeStorage()) {
@@ -29,8 +49,10 @@ export async function getSetting<T>(key: string, defaultValue: T): Promise<T> {
       const res = await chrome.storage.local.get(storageKey(key))
       const value = res[storageKey(key)]
       if (value !== undefined) return value as T
-    } catch {
-      // ignore, fall through to Dexie
+    } catch (err) {
+      // 权威源读取失败：会退化成下面的 Dexie（content script 里是空库）→ 最终拿到默认值。
+      // 表现为「我的设置突然全变默认了」，必须留痕。
+      noteSettingsError('read', key, err)
     }
   }
 
@@ -40,12 +62,13 @@ export async function getSetting<T>(key: string, defaultValue: T): Promise<T> {
     if (result) {
       // 迁移：把旧值镜像到 chrome.storage.local，之后 content script 也能读到
       if (hasChromeStorage()) {
-        chrome.storage.local.set({ [storageKey(key)]: result.value }).catch(() => {})
+        chrome.storage.local.set({ [storageKey(key)]: result.value })
+          .catch((err) => noteSettingsError('write', key, err))
       }
       return result.value as T
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    noteSettingsError('read', `dexie:${key}`, err)
   }
   return defaultValue
 }
@@ -54,14 +77,17 @@ export async function setSetting(key: string, value: unknown): Promise<void> {
   // 双写：Dexie + chrome.storage.local
   try {
     await db.settings.put({ key, value })
-  } catch {
-    // content script 中写入页面域 DB 失败也无妨
+  } catch (err) {
+    // content script 中写入页面域 DB 失败属预期行为（网页域库与扩展域不互通），
+    // 但在扩展页面里失败就不正常了 —— 统一留痕，交给诊断中心判断上下文。
+    noteSettingsError('write', `dexie:${key}`, err)
   }
   if (hasChromeStorage()) {
     try {
       await chrome.storage.local.set({ [storageKey(key)]: value })
-    } catch {
-      // ignore
+    } catch (err) {
+      // 最危险的一种：权威源写入失败 → 用户刚改的配置永久丢失且无人知晓
+      noteSettingsError('write', key, err)
     }
   }
 }
@@ -75,8 +101,8 @@ export async function getAllSettings(): Promise<Record<string, unknown>> {
     for (const item of all) {
       result[item.key] = item.value
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    noteSettingsError('read', 'dexie:*', err)
   }
 
   // 再用 chrome.storage.local 覆盖（更权威）
@@ -88,8 +114,8 @@ export async function getAllSettings(): Promise<Record<string, unknown>> {
           result[k.slice(STORAGE_PREFIX.length)] = v
         }
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      noteSettingsError('read', '*', err)
     }
   }
   return result
@@ -114,8 +140,9 @@ export async function syncSettingsToSharedStorage(): Promise<void> {
     if (Object.keys(patch).length > 0) {
       await chrome.storage.local.set(patch)
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    // 迁移失败意味着老用户的配置在 content script 里永远读不到
+    noteSettingsError('migrate', '*', err)
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "qiuzhizhushou",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": false,
   "description": "多平台智能求职助手 — 覆盖 Boss直聘、猎聘、智联招聘、前程无忧、脉脉的 Chrome 扩展：AI 简历画像与语义匹配评分、Tool-Calling 中控 Agent、精投/海投双模式、目标必达自动投递，只认平台确认投递数",
   "type": "module",

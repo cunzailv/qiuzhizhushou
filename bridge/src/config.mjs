@@ -12,7 +12,7 @@ import crypto from 'node:crypto'
 export const DEFAULT_PORT = 18790
 export const DEFAULT_HOST = '127.0.0.1'
 export const BRIDGE_NAME = 'qiuzhizhushou'
-export const BRIDGE_VERSION = '1.3.0'
+export const BRIDGE_VERSION = '1.4.0'
 export const PROTOCOL_VERSION = '1'
 
 export function configPath() {

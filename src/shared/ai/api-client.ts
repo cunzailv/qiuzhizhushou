@@ -90,8 +90,15 @@ export async function markAiFailure(kind: AiFailureMark['kind'], message: string
       const mark: AiFailureMark = { at: now, kind, model: modelName, message: message.slice(0, 300) }
       await chrome.storage.local.set({ [AI_FAILURE_KEY]: mark })
     }
-  } catch {
-    // 存储不可用时忽略，不影响主流程
+  } catch (err) {
+    // 存储不可用时忽略，不影响主流程。
+    // 留痕原因：这个标记是设置页「AI 已降级」提示的唯一来源，写不进去 → 用户看不到任何 AI 故障提示
+    void reportError({
+      source: 'ai.failure-mark',
+      message: 'AI 失败标记写入失败，设置页将无法提示 AI 降级',
+      stack: err instanceof Error ? err.stack : undefined,
+      dedupeWindowMs: 10 * 60_000,
+    })
   }
 }
 
@@ -104,8 +111,14 @@ export async function clearAiFailure(): Promise<void> {
       lastFailureSig = ''
       await chrome.storage.local.remove(AI_FAILURE_KEY)
     }
-  } catch {
-    // 忽略
+  } catch (err) {
+    // 忽略；标记清不掉会让用户看到过期的「AI 已降级」提示，留痕便于确认
+    void reportError({
+      source: 'ai.failure-mark',
+      message: 'AI 失败标记清除失败，可能残留过期的降级提示',
+      stack: err instanceof Error ? err.stack : undefined,
+      dedupeWindowMs: 10 * 60_000,
+    })
   }
 }
 
@@ -198,6 +211,8 @@ export async function chatCompletion(
     feature?: string
     /** 跳过缓存，用于测试连接或强制刷新 */
     forceFresh?: boolean
+    /** 覆盖默认 1500；扫描件 OCR 等长文本场景需要更大上限 */
+    maxTokens?: number
   }
 ): Promise<string> {
   const settings = await resolveAISettings()
@@ -217,7 +232,9 @@ export async function chatCompletion(
 
   const feature = opts?.feature || 'general'
   const traceId = createTraceId()
-  const maxTokens = 1500
+  const maxTokens = opts?.maxTokens && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
+    ? Math.min(Math.floor(opts.maxTokens), 16000)
+    : 1500
   const cacheKey = buildCacheKey({
     baseUrl,
     modelName: settings.modelName,
@@ -364,6 +381,7 @@ export async function chatCompletionWithVision(
   userMessage: string,
   images: ChatImageInput[],
   temperature = 0.2,
+  maxTokens?: number,
 ): Promise<string> {
   const { modelName } = await resolveAISettings()
   if (!isVisionCapableModel(modelName)) {
@@ -371,7 +389,7 @@ export async function chatCompletionWithVision(
     console.warn(`[AI] 当前模型 ${modelName} 不支持图片输入，跳过视觉调用`)
     return ''
   }
-  return chatCompletion(systemPrompt, userMessage, temperature, { images })
+  return chatCompletion(systemPrompt, userMessage, temperature, { images, maxTokens, feature: 'resume_ocr' })
 }
 
 /** 检查 AI 是否已配置（仅验证 key/url 是否存在，不发网络请求） */export async function checkAIConfigured(): Promise<{ configured: boolean; reason: string }> {

@@ -13,6 +13,7 @@ import {
   MIN_PLATFORM_QUOTA,
   MAX_PLATFORM_QUOTA,
 } from './quota'
+import { reportErrorAsync } from '../db/error-report'
 
 /**
  * 「岗位名称硬闸门」拦截任务的 failReason 标记。
@@ -126,10 +127,38 @@ function formatLogStamp(now: Date): { date: string; time: string } {
 }
 
 /**
- * Campaign 写入串行链：所有 get-modify-set 排队执行，避免并发覆盖吞掉历史。
- * 休息状态也走同一条链，否则「先改内存再写日志」会被日志里的旧副本整份覆盖。
+ * Campaign 读-改-写互斥锁（2026-12-04 补齐）。
+ *
+ * 历史缺陷：注释声称「所有 get-modify-set 排队执行」，但旧 logWriteChain 只串行化了
+ * 日志写入，配额 / 任务状态 / 投递数的读-改-写完全裸奔：
+ *   getCampaign() → 改 quotas.applied++ → saveCampaign()
+ * 两个任务同时完成时，后写者用旧快照整份覆盖，配额只 +1，投递数被少算；
+ * claimNextTask 并发认领还会让同一任务被投两次。
+ * 并发源：后台 tick + content 回执 + 51job URL 补记 + 外部 AI RPC 可同时写。
+ *
+ * 修复：所有「读→改→写」必须走 mutateCampaign()，在同一串行链内原子完成，
+ * 彻底消除丢失更新（lost update）与重复认领。纯读（getCampaign）不需要加锁。
  */
-let logWriteChain: Promise<unknown> = Promise.resolve()
+let campaignMutationChain: Promise<unknown> = Promise.resolve()
+
+/**
+ * 在互斥锁内原子执行一次 campaign 读-改-写；mutator 返回值即 mutateCampaign 的返回值。
+ *
+ * 注意（避免死锁）：mutator 内部**不要**再调用 appendCampaignLog / 其它同样走锁的写函数，
+ * 否则会自己等自己。需要「改状态 + 写日志」时，在 mutator 里直接 push 到 campaign.logs
+ * 并 saveCampaign，然后由锁外的 appendCampaignLog 补日志（它会重读最新快照，不覆盖本次修改）。
+ */
+export async function mutateCampaign<T>(
+  mutator: (campaign: Campaign | null) => Promise<T> | T,
+): Promise<T> {
+  const run = campaignMutationChain.then(async () => {
+    const campaign = await getCampaign()
+    return await mutator(campaign)
+  })
+  // 无论成败都让出锁，避免一次异常卡死整条链
+  campaignMutationChain = run.catch(() => undefined)
+  return run
+}
 
 /** 获取当前活动的 Campaign，若无或格式损坏则返回 null */
 export async function getCampaign(): Promise<Campaign | null> {
@@ -238,13 +267,12 @@ export async function createNewCampaign(
     logs: [initLog],
   }
 
-  // 初始日志同样进串行链，避免和紧随其后的 appendCampaignLog 互相覆盖
-  const task = logWriteChain.then(async () => {
+  // 新建是整份覆盖，走 campaign 互斥链与其它写串行，
+  // 避免新建过程中被 in-flight 的配额/任务写入覆盖成半新半旧的脏 campaign。
+  await mutateCampaign(async () => {
     await saveCampaign(campaign)
     await archiveLogEntry(initLog)
   })
-  logWriteChain = task.catch(() => {})
-  await task
   return campaign
 }
 
@@ -260,9 +288,8 @@ export function appendCampaignLog(
   message: string,
   level: CampaignLog['level'] = 'info',
 ): Promise<void> {
-  const task = logWriteChain.then(() => appendCampaignLogInternal(message, level))
-  logWriteChain = task.catch(() => {})
-  return task
+  // 统一走 campaign 互斥链（与配额/任务状态写入串行），避免日志重读覆盖状态修改
+  return mutateCampaign(() => appendCampaignLogInternal(message, level))
 }
 
 export interface RestStatePatch {
@@ -299,9 +326,7 @@ async function persistRestStateInternal(patch: RestStatePatch): Promise<Campaign
 }
 
 export function persistRestState(patch: RestStatePatch): Promise<Campaign | null> {
-  const task = logWriteChain.then(() => persistRestStateInternal(patch))
-  logWriteChain = task.catch(() => {})
-  return task
+  return mutateCampaign(() => persistRestStateInternal(patch))
 }
 
 /**
@@ -327,9 +352,7 @@ async function persistCapacityGoalInternal(goal: CapacityGoal | null): Promise<C
 }
 
 export function persistCapacityGoal(goal: CapacityGoal | null): Promise<Campaign | null> {
-  const task = logWriteChain.then(() => persistCapacityGoalInternal(goal))
-  logWriteChain = task.catch(() => {})
-  return task
+  return mutateCampaign(() => persistCapacityGoalInternal(goal))
 }
 
 async function appendCampaignLogInternal(
@@ -359,7 +382,7 @@ async function appendCampaignLogInternal(
   await archiveLogEntry(entry)
 }
 
-/** 把单条日志追加到跨轮次归档（必须在 logWriteChain 内调用） */
+/** 把单条日志追加到跨轮次归档（必须在 campaign 互斥链内调用） */
 async function archiveLogEntry(entry: CampaignLog): Promise<void> {
   try {
     const stored = await chrome.storage.local.get(STORAGE_KEY_LOG_HISTORY)
@@ -370,8 +393,16 @@ async function archiveLogEntry(entry: CampaignLog): Promise<void> {
     await chrome.storage.local.set({
       [STORAGE_KEY_LOG_HISTORY]: history.slice(-MAX_LOG_HISTORY),
     })
-  } catch {
-    // 忽略归档写入异常，主链路照常
+  } catch (err) {
+    // 归档写入失败不影响主链路（当轮日志仍在 campaign.logs 里），
+    // 但跨轮次历史会缺条，留痕以便排查「历史日志对不上」
+    reportErrorAsync({
+      source: 'queue-store',
+      message: '行为日志归档写入失败',
+      stack: err instanceof Error ? err.stack : undefined,
+      context: err instanceof Error ? err.message : String(err),
+      dedupeWindowMs: 5 * 60_000,
+    })
   }
 }
 
@@ -396,26 +427,30 @@ export async function togglePlatformEnabled(
   platform: PlatformId,
   enabled: boolean,
 ): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  if (campaign.quotas[platform]) {
-    campaign.quotas[platform].enabled = enabled
+  const campaign = await mutateCampaign(async (cmp) => {
+    if (!cmp) return null
+    if (!cmp.quotas[platform]) return cmp
+    cmp.quotas[platform].enabled = enabled
+    await saveCampaign(cmp)
+    return cmp
+  })
+  if (campaign && campaign.quotas[platform]) {
     await appendCampaignLog(
       `${enabled ? '🟢 已启用' : '⚪ 已禁用'} 平台：${platform}`,
       enabled ? 'info' : 'warn',
     )
-    await saveCampaign(campaign)
   }
   return campaign
 }
 
 /** 动态更新 Campaign 的工作时段窗口 */
 export async function updateCampaignWindows(windows: TimeWindow[]): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  campaign.windows = windows
-  await saveCampaign(campaign)
-  return campaign
+  return mutateCampaign(async (campaign) => {
+    if (!campaign) return null
+    campaign.windows = windows
+    await saveCampaign(campaign)
+    return campaign
+  })
 }
 
 /**
@@ -426,38 +461,40 @@ export async function updateCampaignWindows(windows: TimeWindow[]): Promise<Camp
 export async function updateCampaignQuotas(
   quotas: Partial<Record<PlatformId, number>>,
 ): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-
-  const changes: string[] = []
-  for (const pid of Object.keys(campaign.quotas) as PlatformId[]) {
-    const candidate = quotas[pid]
-    if (candidate === undefined || !Number.isFinite(candidate)) continue
-    const q = campaign.quotas[pid]
-    const nextQuota = Math.min(
-      MAX_PLATFORM_QUOTA,
-      Math.max(MIN_PLATFORM_QUOTA, Math.round(candidate)),
-    )
-    if (q.quota === nextQuota) continue
-    q.quota = nextQuota
-    if (q.exhausted && q.applied < nextQuota) q.exhausted = false
-    changes.push(`${QUOTA_PLATFORM_NAMES[pid]} ${nextQuota}`)
+  const { campaign, changes } = await mutateCampaign(async (cmp) => {
+    if (!cmp) return { campaign: null, changes: [] as string[] }
+    const changeList: string[] = []
+    for (const pid of Object.keys(cmp.quotas) as PlatformId[]) {
+      const candidate = quotas[pid]
+      if (candidate === undefined || !Number.isFinite(candidate)) continue
+      const q = cmp.quotas[pid]
+      const nextQuota = Math.min(
+        MAX_PLATFORM_QUOTA,
+        Math.max(MIN_PLATFORM_QUOTA, Math.round(candidate)),
+      )
+      if (q.quota === nextQuota) continue
+      q.quota = nextQuota
+      if (q.exhausted && q.applied < nextQuota) q.exhausted = false
+      changeList.push(`${QUOTA_PLATFORM_NAMES[pid]} ${nextQuota}`)
+    }
+    if (changeList.length > 0) await saveCampaign(cmp)
+    return { campaign: cmp, changes: changeList }
+  })
+  if (changes.length > 0) {
+    // 锁外补日志：appendCampaignLog 会重读最新快照，不覆盖本次修改
+    await appendCampaignLog(`🎯 已更新投递数量：${changes.join('、')}`, 'info')
   }
-  if (changes.length === 0) return campaign
-
-  await saveCampaign(campaign)
-  // appendCampaignLog 会重新读取并保存 campaign，必须放在 saveCampaign 之后，避免覆盖本次修改
-  await appendCampaignLog(`🎯 已更新投递数量：${changes.join('、')}`, 'info')
   return campaign
 }
 
 /** 动态更新 Campaign 的拟人间歇配置 */
 export async function updateCampaignInterval(interval: IntervalConfig): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  campaign.intervalConfig = interval
-  await saveCampaign(campaign)
-  return campaign
+  return mutateCampaign(async (campaign) => {
+    if (!campaign) return null
+    campaign.intervalConfig = interval
+    await saveCampaign(campaign)
+    return campaign
+  })
 }
 
 /** 批量添加任务到队列中（双重去重：ID + 平台/公司/职位名指纹） */
@@ -532,22 +569,20 @@ export function isStaleNonJobUrlTask(
  * 这些任务从未成功投递过，删除既不会造成重复投递，也能让同名岗位重新入队。
  */
 export async function purgeStaleJobUrlTasks(): Promise<number> {
-  const campaign = await getCampaign()
-  if (!campaign || !Array.isArray(campaign.tasks)) return 0
-  const before = campaign.tasks.length
-  campaign.tasks = campaign.tasks.filter((t) => !isStaleNonJobUrlTask(t))
-  const purged = before - campaign.tasks.length
-  if (purged > 0) await saveCampaign(campaign)
-  return purged
+  return mutateCampaign(async (campaign) => {
+    if (!campaign || !Array.isArray(campaign.tasks)) return 0
+    const before = campaign.tasks.length
+    campaign.tasks = campaign.tasks.filter((t) => !isStaleNonJobUrlTask(t))
+    const purged = before - campaign.tasks.length
+    if (purged > 0) await saveCampaign(campaign)
+    return purged
+  })
 }
 
 export async function appendTasksToCampaign(
   tasks: Omit<ApplyTask, 'status' | 'attempts' | 'createdAt'>[],
   opts: AppendTasksOptions = {},
 ): Promise<number> {
-  const campaign = await getCampaign()
-  if (!campaign) return 0
-
   // 采集层已修好 URL 分类，这里再拦一道：任何历史路径都不能把公司页链接
   // 重新写成 51job 任务，否则又会回到「反复认领 → 找不到卡片 → 清空队列」的死循环。
   tasks = tasks.filter((t) => !isStaleNonJobUrlTask(t))
@@ -556,67 +591,74 @@ export async function appendTasksToCampaign(
   const now = Date.now()
   const cooldownMs = Math.max(0, opts.retryCooldownMs ?? TASK_RETRY_COOLDOWN_MS)
 
-  // 旧版把 **所有** 历史任务（含 skipped / failed）都当成永久去重键。
-  // 结果：被门槛跳过的岗位永远占着 company:title，同一页再采时
-  // 35 个对口岗位全部「已存在」→ added=0 → 队列只减不增 → AIbot 无限空转，
-  // 用户设了目标产能也一个都投不出去。
-  // 现在：done / pending / running / paused / failed 仍占位；skipped 过冷却期后回收，
-  // 并且把已尝试次数带过去，超过 MAX_TASK_RECYCLES 就永久占位。
-  const existingIds = new Set<string>()
-  const existingJobKeys = new Set<string>()
-  const recyclableIds = new Set<string>()
-  /** 回收任务的「已尝试次数」，按同一批去重键映射给重新入队的任务 */
-  const recycledAttempts = new Map<string, number>()
+  const { addedCount, recycled } = await mutateCampaign(async (campaign) => {
+    if (!campaign) return { addedCount: 0, recycled: 0 }
 
-  for (const t of campaign.tasks) {
-    const key = t.company && t.jobTitle
-      ? `${t.platform}:${t.company.trim()}:${t.jobTitle.trim()}`
-      : ''
-    if (isRecyclableTask(t, now, cooldownMs)) {
-      recyclableIds.add(t.id)
-      const carried = (Number(t.attempts) || 0) + 1
-      for (const idKey of [t.id, t.jobId, key]) {
-        if (!idKey) continue
-        recycledAttempts.set(idKey, Math.max(recycledAttempts.get(idKey) || 0, carried))
+    // 旧版把 **所有** 历史任务（含 skipped / failed）都当成永久去重键。
+    // 结果：被门槛跳过的岗位永远占着 company:title，同一页再采时
+    // 35 个对口岗位全部「已存在」→ added=0 → 队列只减不增 → AIbot 无限空转，
+    // 用户设了目标产能也一个都投不出去。
+    // 现在：done / pending / running / paused / failed 仍占位；skipped 过冷却期后回收，
+    // 并且把已尝试次数带过去，超过 MAX_TASK_RECYCLES 就永久占位。
+    const existingIds = new Set<string>()
+    const existingJobKeys = new Set<string>()
+    const recyclableIds = new Set<string>()
+    /** 回收任务的「已尝试次数」，按同一批去重键映射给重新入队的任务 */
+    const recycledAttempts = new Map<string, number>()
+
+    for (const t of campaign.tasks) {
+      const key = t.company && t.jobTitle
+        ? `${t.platform}:${t.company.trim()}:${t.jobTitle.trim()}`
+        : ''
+      if (isRecyclableTask(t, now, cooldownMs)) {
+        recyclableIds.add(t.id)
+        const carried = (Number(t.attempts) || 0) + 1
+        for (const idKey of [t.id, t.jobId, key]) {
+          if (!idKey) continue
+          recycledAttempts.set(idKey, Math.max(recycledAttempts.get(idKey) || 0, carried))
+        }
+        continue
       }
-      continue
-    }
-    existingIds.add(t.id)
-    if (key) existingJobKeys.add(key)
-  }
-
-  let recycled = 0
-  if (recyclableIds.size > 0) {
-    const before = campaign.tasks.length
-    campaign.tasks = campaign.tasks.filter((t) => !recyclableIds.has(t.id))
-    recycled = before - campaign.tasks.length
-  }
-
-  let addedCount = 0
-  for (const t of tasks) {
-    const key = t.company && t.jobTitle ? `${t.platform}:${t.company.trim()}:${t.jobTitle.trim()}` : ''
-    if (!existingIds.has(t.id) && (!key || !existingJobKeys.has(key))) {
-      const carried = Math.max(
-        recycledAttempts.get(t.id) || 0,
-        (t.jobId && recycledAttempts.get(t.jobId)) || 0,
-        (key && recycledAttempts.get(key)) || 0,
-      )
-      campaign.tasks.push({
-        ...t,
-        status: 'pending',
-        attempts: Math.min(carried, MAX_TASK_RECYCLES),
-        createdAt: now,
-      })
       existingIds.add(t.id)
       if (key) existingJobKeys.add(key)
-      addedCount++
     }
-  }
 
-  if (addedCount > 0 || recycled > 0) {
-    await saveCampaign(campaign)
-  }
+    let recycledCount = 0
+    if (recyclableIds.size > 0) {
+      const before = campaign.tasks.length
+      campaign.tasks = campaign.tasks.filter((t) => !recyclableIds.has(t.id))
+      recycledCount = before - campaign.tasks.length
+    }
+
+    let added = 0
+    for (const t of tasks) {
+      const key = t.company && t.jobTitle ? `${t.platform}:${t.company.trim()}:${t.jobTitle.trim()}` : ''
+      if (!existingIds.has(t.id) && (!key || !existingJobKeys.has(key))) {
+        const carried = Math.max(
+          recycledAttempts.get(t.id) || 0,
+          (t.jobId && recycledAttempts.get(t.jobId)) || 0,
+          (key && recycledAttempts.get(key)) || 0,
+        )
+        campaign.tasks.push({
+          ...t,
+          status: 'pending',
+          attempts: Math.min(carried, MAX_TASK_RECYCLES),
+          createdAt: now,
+        })
+        existingIds.add(t.id)
+        if (key) existingJobKeys.add(key)
+        added++
+      }
+    }
+
+    if (added > 0 || recycledCount > 0) {
+      await saveCampaign(campaign)
+    }
+    return { addedCount: added, recycled: recycledCount }
+  })
+
   if (recycled > 0) {
+    // 锁外补日志：appendCampaignLog 会重读最新快照，不覆盖本次修改
     await appendCampaignLog(
       `♻️ 已回收 ${recycled} 条历史跳过岗位记录（冷却 ${Math.round(cooldownMs / 60_000)} 分钟，最多重试 ${MAX_TASK_RECYCLES} 次），按当前门槛与策略重新评估入队（新增 ${addedCount} 个）`,
       'info',
@@ -630,19 +672,22 @@ export async function appendTasksToCampaign(
  * 保留已完成 (done)、已跳过 (skipped) 和已失败 (failed) 的审计历史，只清除挂起中的 pending 任务
  */
 export async function clearPendingTasks(platform?: PlatformId): Promise<number> {
-  const campaign = await getCampaign()
-  if (!campaign) return 0
+  const prevPending = await mutateCampaign(async (campaign) => {
+    if (!campaign) return 0
 
-  const prevPending = campaign.tasks.filter((t) => t.status === 'pending' && (!platform || t.platform === platform)).length
-  if (prevPending === 0) return 0
+    const before = campaign.tasks.filter((t) => t.status === 'pending' && (!platform || t.platform === platform)).length
+    if (before === 0) return 0
 
-  campaign.tasks = campaign.tasks.filter((t) => {
-    if (t.status !== 'pending') return true
-    if (platform && t.platform !== platform) return true
-    return false
+    campaign.tasks = campaign.tasks.filter((t) => {
+      if (t.status !== 'pending') return true
+      if (platform && t.platform !== platform) return true
+      return false
+    })
+
+    await saveCampaign(campaign)
+    return before
   })
-
-  await saveCampaign(campaign)
+  if (prevPending === 0) return 0
   await appendCampaignLog(
     `🧹 已清空 ${platform ? `[${platform}] ` : ''}${prevPending} 个旧页面的待投缓存任务，准备同步当前最新页面岗位...`,
     'info',
@@ -657,100 +702,105 @@ export async function clearPendingTasks(platform?: PlatformId): Promise<number> 
  * 3. 标记为 running 并附带租约时间戳
  */
 export async function claimNextTask(leaseDurationMs = 180_000): Promise<{ task: ApplyTask | null; campaign: Campaign | null }> {
-  const campaign = await getCampaign()
-  if (!campaign || campaign.status !== 'running') {
-    return { task: null, campaign }
-  }
+  // 认领必须独占：并发认领会让同一任务被两个执行器同时投递（重复投递）
+  return mutateCampaign(async (campaign) => {
+    if (!campaign || campaign.status !== 'running') {
+      return { task: null, campaign }
+    }
 
-  const now = Date.now()
+    const now = Date.now()
 
-  // 1. 租约回收检查
-  for (const t of campaign.tasks) {
-    if (t.status === 'running' && t.leaseUntil && t.leaseUntil <= now) {
-      if (t.attempts < 2) {
-        t.status = 'pending'
-        t.leaseUntil = undefined
-      } else {
-        t.status = 'failed'
-        t.failReason = '任务执行租约超时且重试超限'
-        t.leaseUntil = undefined
-        const pQuota = campaign.quotas[t.platform]
-        if (pQuota) pQuota.failed++
+    // 1. 租约回收检查
+    for (const t of campaign.tasks) {
+      if (t.status === 'running' && t.leaseUntil && t.leaseUntil <= now) {
+        if (t.attempts < 2) {
+          t.status = 'pending'
+          t.leaseUntil = undefined
+        } else {
+          t.status = 'failed'
+          t.failReason = '任务执行租约超时且重试超限'
+          t.leaseUntil = undefined
+          const pQuota = campaign.quotas[t.platform]
+          if (pQuota) pQuota.failed++
+        }
       }
     }
-  }
 
-  // 2. 查找可调度的任务（必须该平台已启用 enabled !== false）
-  const nextTask = campaign.tasks.find((t) => {
-    if (t.status !== 'pending') return false
-    const quota = campaign.quotas[t.platform]
-    if (!quota) return false
-    if (!quota.enabled) return false // 用户未开启此平台，跳过！
-    if (quota.exhausted) return false
-    if (quota.applied >= quota.quota) return false
-    return true
-  })
+    // 2. 查找可调度的任务（必须该平台已启用 enabled !== false）
+    const nextTask = campaign.tasks.find((t) => {
+      if (t.status !== 'pending') return false
+      const quota = campaign.quotas[t.platform]
+      if (!quota) return false
+      if (!quota.enabled) return false // 用户未开启此平台，跳过！
+      if (quota.exhausted) return false
+      if (quota.applied >= quota.quota) return false
+      return true
+    })
 
-  if (!nextTask) {
+    if (!nextTask) {
+      await saveCampaign(campaign)
+      return { task: null, campaign }
+    }
+
+    // 3. 标记为 running 并锁定
+    nextTask.status = 'running'
+    nextTask.attempts++
+    nextTask.leaseUntil = now + leaseDurationMs
+    campaign.lastTickAt = now
+
     await saveCampaign(campaign)
-    return { task: null, campaign }
-  }
-
-  // 3. 标记为 running 并锁定
-  nextTask.status = 'running'
-  nextTask.attempts++
-  nextTask.leaseUntil = now + leaseDurationMs
-  campaign.lastTickAt = now
-
-  await saveCampaign(campaign)
-  return { task: nextTask, campaign }
+    return { task: nextTask, campaign }
+  })
 }
 
-/** 更新特定任务的结果 */
+/** 更新特定任务的结果（走互斥锁：配额自增必须与其它写入串行，否则并发丢更新） */
 export async function updateTaskResult(
   taskId: string,
   updates: Partial<Pick<ApplyTask, 'status' | 'matchScore' | 'matchReason' | 'greeting' | 'appliedAt' | 'failReason' | 'aiCostTokens'>>,
 ): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
+  return mutateCampaign(async (campaign) => {
+    if (!campaign) return null
 
-  const task = campaign.tasks.find((t) => t.id === taskId)
-  if (!task) return campaign
+    const task = campaign.tasks.find((t) => t.id === taskId)
+    if (!task) return campaign
 
-  const prevStatus = task.status
-  Object.assign(task, updates)
-  task.leaseUntil = undefined // 清除租约
+    const prevStatus = task.status
+    Object.assign(task, updates)
+    task.leaseUntil = undefined // 清除租约
 
-  // 同步更新统计指标
-  const pQuota = campaign.quotas[task.platform]
-  if (pQuota && prevStatus !== task.status) {
-    if (task.status === 'done') {
-      pQuota.applied++
-      campaign.consecutiveRestCounter = (campaign.consecutiveRestCounter || 0) + 1
-    } else if (task.status === 'skipped') {
-      pQuota.skipped++
-    } else if (task.status === 'failed') {
-      pQuota.failed++
+    // 同步更新统计指标
+    const pQuota = campaign.quotas[task.platform]
+    if (pQuota && prevStatus !== task.status) {
+      if (task.status === 'done') {
+        pQuota.applied++
+        campaign.consecutiveRestCounter = (campaign.consecutiveRestCounter || 0) + 1
+      } else if (task.status === 'skipped') {
+        pQuota.skipped++
+      } else if (task.status === 'failed') {
+        pQuota.failed++
+      }
     }
-  }
 
-  if (updates.aiCostTokens) {
-    campaign.aiBudgetUsed = (campaign.aiBudgetUsed || 0) + updates.aiCostTokens
-  }
+    if (updates.aiCostTokens) {
+      campaign.aiBudgetUsed = (campaign.aiBudgetUsed || 0) + updates.aiCostTokens
+    }
 
-  await saveCampaign(campaign)
-  return campaign
+    await saveCampaign(campaign)
+    return campaign
+  })
 }
 
 /** 标记某平台日限已耗尽 */
 export async function markPlatformExhausted(platform: PlatformId): Promise<void> {
-  const campaign = await getCampaign()
-  if (!campaign) return
-  if (campaign.quotas[platform]) {
+  const changed = await mutateCampaign(async (campaign) => {
+    if (!campaign || !campaign.quotas[platform]) return false
     campaign.quotas[platform].exhausted = true
+    await saveCampaign(campaign)
+    return true
+  })
+  if (changed) {
     await appendCampaignLog(`⚠️ 平台 ${platform} 今日投递上限已耗尽，已自动切出`, 'warn')
   }
-  await saveCampaign(campaign)
 }
 
 /**
@@ -761,16 +811,17 @@ export async function markPlatformExhausted(platform: PlatformId): Promise<void>
 export async function clearPlatformExhausted(platforms: PlatformId[]): Promise<number> {
   if (!platforms || platforms.length === 0) return 0
   const ids = new Set(platforms)
-  const campaign = await getCampaign()
-  if (!campaign) return 0
-  let cleared = 0
-  for (const pid of Object.keys(campaign.quotas) as PlatformId[]) {
-    const q = campaign.quotas[pid]
-    if (ids.has(pid) && q?.exhausted) {
-      q.exhausted = false
-      cleared++
+  return mutateCampaign(async (campaign) => {
+    if (!campaign) return 0
+    let cleared = 0
+    for (const pid of Object.keys(campaign.quotas) as PlatformId[]) {
+      const q = campaign.quotas[pid]
+      if (ids.has(pid) && q?.exhausted) {
+        q.exhausted = false
+        cleared++
+      }
     }
-  }
-  if (cleared > 0) await saveCampaign(campaign)
-  return cleared
+    if (cleared > 0) await saveCampaign(campaign)
+    return cleared
+  })
 }

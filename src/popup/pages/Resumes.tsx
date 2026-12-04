@@ -113,25 +113,21 @@ export default function Resumes() {
       log(MOD, 'upload', `Parsed rawText: ${rawText.length} chars`)
 
       // 扫描件 / 图片型 PDF 没有文本层，parsePDF 拿不到内容。
-      // 用支持视觉的模型（DeepSeek V4.1 Flash 原生支持图片）把前两页读成文字。
+      // 用视觉模型识别：并行渲染前 4 页 + JPEG 压缩 + 指纹缓存（重复上传秒出）+ max_tokens 4000。
       if (fileType === 'pdf' && rawText.trim().length < 100) {
         try {
-          showToast('检测到扫描件简历，正在用视觉模型识别...', 'info')
-          const { renderPDFPagesToImages } = await import('../../shared/parser/pdf-parser')
-          const { chatCompletionWithVision } = await import('../../shared/ai')
-          const images = await renderPDFPagesToImages(file, 2)
-          if (images.length > 0) {
-            const ocrText = await chatCompletionWithVision(
-              '你是专业的简历文字提取助手。逐字提取图片中的简历内容，保留原有分区（个人信息、工作经历、项目经历、教育背景、技能），不要总结、不要编造、不要补充图片里没有的内容。',
-              '请把这份简历图片转换成纯文本，尽量保留原文措辞与时间、公司、职位等关键信息。',
-              images.map((data) => ({ data })),
-              0.1,
-            )
-            if (ocrText && ocrText.trim().length > rawText.trim().length) {
-              rawText = ocrText.trim()
-              log(MOD, 'upload', `Vision OCR extracted ${rawText.length} chars from scanned PDF`)
-              showToast('扫描件识别完成', 'success')
-            }
+          const { extractTextFromScannedResume } = await import('../../shared/parser/resume-ocr')
+          const ocrText = await extractTextFromScannedResume(file, 4, (stage, detail) => {
+            if (stage === 'cache') showToast('扫描件识别：命中缓存，秒速读取', 'success')
+            else if (stage === 'render') showToast('检测到扫描件简历，正在并行渲染页面...', 'info')
+            else if (stage === 'recognize') showToast(detail || '正在识别简历文字...', 'info')
+          })
+          if (ocrText && ocrText.trim().length > rawText.trim().length) {
+            rawText = ocrText.trim()
+            log(MOD, 'upload', `Vision OCR extracted ${rawText.length} chars from scanned PDF (optimized)`)
+            showToast(`扫描件识别完成（${rawText.length} 字）`, 'success')
+          } else if (!ocrText) {
+            logWarn(MOD, 'upload', 'Scanned PDF OCR returned empty (model may not support vision)', undefined)
           }
         } catch (error) {
           logWarn(MOD, 'upload', 'Scanned PDF vision fallback failed', error)

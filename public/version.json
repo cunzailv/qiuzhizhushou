@@ -1,20 +1,12 @@
 {
-  "version": "1.3.0",
+  "version": "1.4.0",
   "releasedAt": "2026-12-04",
-  "title": "设置页一键更新 + 新版本提示",
+  "title": "账号安全熔断 + 扫描件 OCR 提速提准",
   "changelog": [
-    {
-      "type": "feat",
-      "text": "设置页新增「版本更新」卡片：检查更新、一键更新（需本地桥接），未配桥接时降级为复制更新命令"
-    },
-    {
-      "type": "feat",
-      "text": "后台每 12 小时静默检查新版本，发现后弹通知（同版本只提示一次）"
-    },
-    {
-      "type": "fix",
-      "text": "修复设置页更新卡片在 popup 不显示的问题：popup 与管理后台两个设置页都已接入"
-    }
+    { "type": "fix", "text": "【重要】账号被封/命中验证码后上独立安全熔断锁，任何恢复路径（含目标必达、外部 AI、重载自愈、误点继续）都无法在被封账号上重启投递" },
+    { "type": "fix", "text": "熔断后必须在面板点「我已确认账号恢复」手动解锁，解锁也不会自动重启，需重新点开始投递" },
+    { "type": "feat", "text": "扫描件简历 OCR 优化：并行渲染前 4 页 + JPEG 压缩（体积降约 5-10 倍）+ max_tokens 提到 4000 + 文件指纹缓存（重复上传秒出）" },
+    { "type": "fix", "text": "修复设置页更新卡片在 popup 不显示的问题：popup 与管理后台两个设置页都已接入" }
   ],
   "updateCommand": "git pull && npm install && npm run build",
   "repository": "https://github.com/cunzailv/qiuzhizhushou"

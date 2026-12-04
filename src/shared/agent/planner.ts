@@ -15,7 +15,8 @@ import { buildReview, type ReviewResult } from './butler/review-planner'
 import { buildOutcomeFeedback, type OutcomeFeedback } from './outcome-feedback'
 import { evaluateAuthorization, loadActivePolicy } from './authorization'
 import { MIN_PLATFORM_QUOTA } from './quota'
-import { appendCampaignLog, saveCampaign, type Campaign } from './queue-store'
+import { appendCampaignLog, saveCampaign, mutateCampaign, type Campaign } from './queue-store'
+import { reportErrorAsync } from '../db/error-report'
 import { logWarn } from '../utils/logger'
 import type { AuthorizationPolicy, GrantLevel } from '../types/candidate-profile'
 import type { Experience } from '../types/experience'
@@ -207,8 +208,16 @@ export async function planNextCycle(ctx: PlanningContext): Promise<PlannerDecisi
       narrative = clean
       source = 'llm_assisted'
     }
-  } catch {
-    // 未配置 API Key / 超额 / 网络异常 → 保持本地结论
+  } catch (err) {
+    // 未配置 API Key / 超额 / 网络异常 → 保持本地结论（降级行为不变），
+    // 但留痕：否则用户只会看到「策略建议一直是本地规则版」，不知道 AI 其实没通
+    reportErrorAsync({
+      source: 'planner',
+      message: '规划器 LLM 叙事生成失败，已降级为本地结论',
+      stack: err instanceof Error ? err.stack : undefined,
+      context: err instanceof Error ? err.message : String(err),
+      dedupeWindowMs: 10 * 60_000,
+    })
   }
   return {
     createdAt: new Date().toISOString(),
@@ -244,17 +253,22 @@ async function applyDecision(
     decision.skipped.push('L3 真实结果样本不足，本轮只记录建议、不自动改参数')
     return
   }
-  let changed = false
-  for (const q of Object.values(campaign.quotas)) {
-    if (!q.enabled || q.exhausted) continue
-    const next = Math.max(MIN_PLATFORM_QUOTA, Math.round(q.quota * 0.9))
-    if (next !== q.quota) {
-      q.quota = next
-      changed = true
+  // 配额下调必须在锁内基于最新快照重算，避免用旧快照整份覆盖 tick 写入的认领/投递数
+  const changed = await mutateCampaign(async (latest) => {
+    if (!latest) return false
+    let touched = false
+    for (const q of Object.values(latest.quotas)) {
+      if (!q.enabled || q.exhausted) continue
+      const next = Math.max(MIN_PLATFORM_QUOTA, Math.round(q.quota * 0.9))
+      if (next !== q.quota) {
+        q.quota = next
+        touched = true
+      }
     }
-  }
+    if (touched) await saveCampaign(latest)
+    return touched
+  })
   if (changed) {
-    await saveCampaign(campaign)
     decision.applied.push('保守下调本轮各启用平台配额 10%（不低于平台最低配额，仅影响当前 campaign）')
   }
 }

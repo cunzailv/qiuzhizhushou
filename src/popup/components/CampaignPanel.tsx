@@ -21,6 +21,8 @@ import {
   Zap,
 } from 'lucide-react'
 import type { CampaignStats } from '../../shared/agent/campaign'
+import type { SafetyLockout } from '../../shared/agent/safety-lockout'
+import { describeLockout } from '../../shared/agent/safety-lockout'
 import type { PlatformId, TimeWindow, IntervalConfig } from '../../shared/agent/quota'
 import {
   DEFAULT_WINDOWS,
@@ -109,6 +111,8 @@ interface CampaignPanelProps {
 
 export const CampaignPanel: React.FC<CampaignPanelProps> = ({ onNotify, onNavigateTab }) => {
   const [stats, setStats] = useState<CampaignStats | null>(null)
+  const [lockout, setLockout] = useState<SafetyLockout | null>(null)
+  const [unlocking, setUnlocking] = useState(false)
   const [assistant, setAssistant] = useState<AssistantControlState>(DEFAULT_ASSISTANT_STATE)
   const [runtime, setRuntime] = useState<AssistantRuntimeState>(DEFAULT_RUNTIME_STATE)
   const [loading, setLoading] = useState(false)
@@ -124,6 +128,36 @@ export const CampaignPanel: React.FC<CampaignPanelProps> = ({ onNotify, onNaviga
     getRuntimeState().then(setRuntime).catch(() => {})
     return subscribeRuntimeState(setRuntime)
   }, [])
+
+  // 安全熔断状态：账号被封 / 验证码后显示醒目的熔断条与手动解锁入口
+  const loadLockout = useCallback(async () => {
+    try {
+      const res = (await chrome.runtime.sendMessage({ type: 'GET_SAFETY_LOCKOUT' })) as {
+        success: boolean; data?: SafetyLockout
+      }
+      if (res?.success) setLockout(res.data || null)
+    } catch { /* 预期内异常，安全忽略 */ }
+  }, [])
+  useEffect(() => {
+    void loadLockout()
+  }, [loadLockout])
+
+  const handleReleaseLockout = useCallback(async () => {
+    const ok = window.confirm(
+      '确认账号已恢复正常、可以安全投递了吗？\n\n解除熔断后不会自动重启投递，需要你再点「开始投递」。若账号仍受限，继续投递会加重处罚。',
+    )
+    if (!ok) return
+    setUnlocking(true)
+    try {
+      const res = (await chrome.runtime.sendMessage({ type: 'RELEASE_SAFETY_LOCKOUT' })) as { success: boolean; error?: string }
+      if (res?.success) {
+        setLockout(null)
+        onNotify?.('安全熔断已解除，确认账号正常后再点「开始投递」', 'success')
+      } else {
+        onNotify?.(res?.error || '解除失败', 'error')
+      }
+    } finally { setUnlocking(false) }
+  }, [loadLockout, onNotify])
 
   const updateAssistant = useCallback(async (patch: Partial<AssistantControlState>) => {
     setAssistant((prev) => ({ ...prev, ...patch }))
@@ -970,6 +1004,31 @@ export const CampaignPanel: React.FC<CampaignPanelProps> = ({ onNotify, onNaviga
         </div>
       )}
 
+      {/* 安全熔断条：账号被封 / 验证码触发后，只有用户显式确认才能解锁，任何自动恢复都被拒绝 */}
+      {lockout?.locked && (
+        <div className="rounded-lg border border-danger/30 bg-danger/10 p-3 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-danger shrink-0 mt-0.5" />
+          <div className="flex-1 min-w-0">
+            <p className="font-medium text-danger text-xs">
+              {lockout.reason === 'blocked' ? '账号受限 · 安全熔断已锁定' : '安全验证码 · 熔断已锁定'}
+            </p>
+            <p className="text-text-secondary text-xs mt-1 leading-relaxed">
+              {describeLockout(lockout)}
+            </p>
+            <button
+              onClick={() => void handleReleaseLockout()}
+              disabled={unlocking}
+              className="mt-2 px-2.5 py-1.5 rounded-md border border-danger/30 bg-danger/10 text-danger text-xs font-medium hover:bg-danger/20 disabled:opacity-50 cursor-pointer"
+            >
+              {unlocking ? '解除中…' : '我已确认账号恢复，解除熔断'}
+            </button>
+            <p className="text-text-muted text-xs mt-1.5">
+              解除后不会自动重启投递，需你再点「开始投递」。账号仍受限时请勿解除。
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* 模拟真人休息提示条：显示配额进度，并给一个立刻恢复的出口 */}
       {stats?.restUntil && stats.restUntil > Date.now() && (
         <div className="bg-surface-dark border border-surface-hairline rounded-lg p-2 flex items-center gap-2">
@@ -1100,11 +1159,12 @@ export const CampaignPanel: React.FC<CampaignPanelProps> = ({ onNotify, onNaviga
         {!isRunning && !isPaused && (
           <button
             onClick={() => void handleStart()}
-            disabled={loading || runtime.mode === 'manual'}
+            disabled={loading || runtime.mode === 'manual' || !!lockout?.locked}
+            title={lockout?.locked ? '安全熔断未解除，不能启动投递' : undefined}
             className="flex-1 py-2.5 px-3 rounded-lg bg-accent text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-sm hover:brightness-105 transition-colors disabled:opacity-50 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
-            一键开跑 AIbot
+            {lockout?.locked ? '熔断锁定中' : '一键开跑 AIbot'}
           </button>
         )}
         {isRunning && (
@@ -1120,11 +1180,12 @@ export const CampaignPanel: React.FC<CampaignPanelProps> = ({ onNotify, onNaviga
         {isPaused && (
           <button
             onClick={handleResume}
-            disabled={loading}
+            disabled={loading || !!lockout?.locked}
+            title={lockout?.locked ? '安全熔断未解除，不能恢复投递' : undefined}
             className="flex-1 py-2.5 px-3 rounded-lg bg-accent text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
           >
             <RotateCw className="w-3.5 h-3.5" />
-            {isCaptchaPaused ? '已解验证码，继续' : '恢复执行'}
+            {lockout?.locked ? '熔断锁定中' : isCaptchaPaused ? '已解验证码，继续' : '恢复执行'}
           </button>
         )}
         {(isRunning || isPaused) && (

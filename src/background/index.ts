@@ -720,6 +720,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  // 安全熔断状态：面板读取并显示「账号受限/验证码」熔断条
+  if (message.type === 'GET_SAFETY_LOCKOUT') {
+    campaignService.getSafetyLockout()
+      .then((lockout) => sendResponse({ success: true, data: lockout }))
+      .catch((err) => sendResponse({ success: false, error: String(err) }))
+    return true
+  }
+
+  // 用户显式确认账号恢复后手动解锁（不会自动重启投递）
+  if (message.type === 'RELEASE_SAFETY_LOCKOUT') {
+    campaignService.releaseSafetyLockout()
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: String(err) }))
+    return true
+  }
+
   if (message.type === 'APPEND_CAMPAIGN_TASKS') {
     const tasks = message.payload?.tasks || []
     appendTasksToCampaign(tasks)

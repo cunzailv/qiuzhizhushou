@@ -7,6 +7,7 @@ import {
   saveCampaign,
   createNewCampaign,
   appendCampaignLog,
+  mutateCampaign,
 } from './queue-store'
 import type { PlatformId, TimeWindow, IntervalConfig } from './quota'
 import {
@@ -118,30 +119,33 @@ export async function startCampaign(
     ...(await getSavedPlatformQuotas()),
     ...(customQuotas ?? {}),
   }
-  const existing = await getCampaign()
-  if (existing && (existing.status === 'running' || existing.status === 'paused')) {
-    existing.status = 'running'
-    existing.pausedReason = undefined
-    existing.windows = actualWindows
-    existing.intervalConfig = savedInterval
+  const existing = await mutateCampaign(async (cmp) => {
+    if (!cmp || (cmp.status !== 'running' && cmp.status !== 'paused')) return null
+    cmp.status = 'running'
+    cmp.pausedReason = undefined
+    cmp.windows = actualWindows
+    cmp.intervalConfig = savedInterval
     // 复用活动时同步最新配额，否则「改了数量再点开跑」仍会沿用旧计划
-    for (const pid of Object.keys(existing.quotas) as PlatformId[]) {
+    for (const pid of Object.keys(cmp.quotas) as PlatformId[]) {
       const nextQuota = effectiveQuotas?.[pid]
       if (nextQuota === undefined || !Number.isFinite(nextQuota)) continue
-      existing.quotas[pid].quota = Math.min(
+      cmp.quotas[pid].quota = Math.min(
         MAX_PLATFORM_QUOTA,
         Math.max(MIN_PLATFORM_QUOTA, Math.round(nextQuota)),
       )
-      if (existing.quotas[pid].exhausted && existing.quotas[pid].applied < existing.quotas[pid].quota) {
-        existing.quotas[pid].exhausted = false
+      if (cmp.quotas[pid].exhausted && cmp.quotas[pid].applied < cmp.quotas[pid].quota) {
+        cmp.quotas[pid].exhausted = false
       }
     }
     if (enabledPlatforms && enabledPlatforms.length > 0) {
-      for (const pid of Object.keys(existing.quotas) as PlatformId[]) {
-        existing.quotas[pid].enabled = enabledPlatforms.includes(pid)
+      for (const pid of Object.keys(cmp.quotas) as PlatformId[]) {
+        cmp.quotas[pid].enabled = enabledPlatforms.includes(pid)
       }
     }
-    await saveCampaign(existing)
+    await saveCampaign(cmp)
+    return cmp
+  })
+  if (existing) {
     await appendCampaignLog('🚀 AIbot 流水线启动，开始全自动巡检与调度投递...', 'info')
     return existing
   }
@@ -152,40 +156,46 @@ export async function startCampaign(
 
 /** 暂停 Campaign（可附带挂起原因：验证码/风控/人工等） */
 export async function pauseCampaign(reason: Campaign['pausedReason'] = 'user'): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  campaign.status = 'paused'
-  campaign.pausedReason = reason
-  await appendCampaignLog(`⏸️ AIbot 已暂停 (原因: ${reason})`, 'warn')
-  await saveCampaign(campaign)
+  const campaign = await mutateCampaign(async (cmp) => {
+    if (!cmp) return null
+    cmp.status = 'paused'
+    cmp.pausedReason = reason
+    await saveCampaign(cmp)
+    return cmp
+  })
+  if (campaign) await appendCampaignLog(`⏸️ AIbot 已暂停 (原因: ${reason})`, 'warn')
   return campaign
 }
 
 /** 恢复 Campaign（人工解除验证码后从断点继续） */
 export async function resumeCampaign(): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  campaign.status = 'running'
-  campaign.pausedReason = undefined
-  // 将处于 paused 态的任务恢复为 pending
-  for (const t of campaign.tasks) {
-    if (t.status === 'paused') {
-      t.status = 'pending'
+  const campaign = await mutateCampaign(async (cmp) => {
+    if (!cmp) return null
+    cmp.status = 'running'
+    cmp.pausedReason = undefined
+    // 将处于 paused 态的任务恢复为 pending
+    for (const t of cmp.tasks) {
+      if (t.status === 'paused') {
+        t.status = 'pending'
+      }
     }
-  }
-  await appendCampaignLog('▶️ AIbot 已恢复执行，继续派发投递任务', 'success')
-  await saveCampaign(campaign)
+    await saveCampaign(cmp)
+    return cmp
+  })
+  if (campaign) await appendCampaignLog('▶️ AIbot 已恢复执行，继续派发投递任务', 'success')
   return campaign
 }
 
 /** 终止 Campaign */
 export async function abortCampaign(reason?: string): Promise<Campaign | null> {
-  const campaign = await getCampaign()
-  if (!campaign) return null
-  campaign.status = 'aborted'
-  if (reason) campaign.pausedReason = 'blocked'
-  await appendCampaignLog(`⏹️ AIbot 流水线已终止${reason ? ` (${reason})` : ''}`, 'error')
-  await saveCampaign(campaign)
+  const campaign = await mutateCampaign(async (cmp) => {
+    if (!cmp) return null
+    cmp.status = 'aborted'
+    if (reason) cmp.pausedReason = 'blocked'
+    await saveCampaign(cmp)
+    return cmp
+  })
+  if (campaign) await appendCampaignLog(`⏹️ AIbot 流水线已终止${reason ? ` (${reason})` : ''}`, 'error')
   return campaign
 }
 
